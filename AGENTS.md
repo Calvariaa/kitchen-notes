@@ -28,7 +28,7 @@ export JAVA_HOME="$HOME/.gradle/jdks/eclipse_adoptium-21-amd64-windows.2"
 |---|---|---|
 | compileSdk / targetSdk | 37 | |
 | minSdk | 26 | Android 8.0+；Android 12 实测支持 |
-| JGit | 6.5.0.202303070854-r | **不要升到 7.x**，见坑 14 |
+| 同步协议 | Route B (v3) | 无状态 HTTP/JSON 增量同步 + `Kn2` 共享密钥 HMAC 鉴权（已移除 JGit） |
 | Gradle | 9.3.1 | wrapper 已入库，`gradlew` 是 100755 |
 | JDK | 21 | |
 
@@ -60,22 +60,21 @@ app/src/main/java/io/github/Calvariaa/kitchennotes/
 │   ├── SettingsStore.kt    设置 / 身份 / 家庭组，JSON 文件
 │   └── ImageIngestor.kt    压缩 + EXIF 方向校正
 ├── sync/
-│   ├── GitRepo.kt          工作区仓库初始化、commitAll、冲突仲裁
-│   ├── GitLock.kt          全局 git 互斥锁（动仓库必须先拿，坑 38）
-│   ├── ConflictResolver.kt 行内冲突标记解析 + updatedAt 仲裁（坑 40）
-│   ├── MeshServer.kt       本机节点服务：/node.git + /mesh/*（人人都是服务端）
-│   ├── MiniGitHandler.kt   HttpCall → JGit UploadPack/ReceivePack
-│   ├── MiniHttpServer.kt   ServerSocket + 手写 HTTP/1.1（含 gzip 请求体）
-│   ├── MeshSync.kt         与每个对端 fetch → merge → push
-│   ├── MeshRepo.kt         本机裸仓库 node.git：镜像 / 回灌 / 旧仓库迁移
-│   ├── MeshGroupManager.kt 创建 / 加入 / 改名 / 退出家庭
-│   ├── MeshApi.kt          /mesh/hello、/mesh/join、/mesh/info 客户端
-│   ├── MeshAuth.kt         给请求打 Kn1 签名头
-│   ├── MeshCrypto.kt       节点身份、验签、家庭密钥派生、密钥解析
-│   ├── MeshWire.kt         节点间 JSON 报文
-│   ├── PeerRegistry.kt     对端名册 + MeshGuard（验签/成员资格/防重放）
+│   ├── SyncLock.kt         本地磁盘合并互斥锁（绝不跨网络持锁）
+│   ├── SyncStore.kt        清单扫描、图片校验存储、三方合并落盘与 sync_base 基线
+│   ├── ConflictResolver.kt 字段级三方合并（对称排序）+ 规范化哈希
+│   ├── MeshServer.kt       本机节点服务：/mesh/* + /sync/*（人人都是服务端）
+│   ├── MiniHttpServer.kt   ServerSocket + 手写 HTTP/1.1（含 100-continue 与 gzip）
+│   ├── MeshSync.kt         与每个对端 manifest → fetch/merge → push + 断联自动重扫
+│   ├── MeshGroupManager.kt 创建 / 加入 / 改名 / 重启服务 / 退出家庭
+│   ├── MeshApi.kt          /mesh/hello、/mesh/join、/mesh/info 及 /sync/* 客户端
+│   ├── MeshAuth.kt         给请求打 Kn2 HMAC 鉴权头与 X-Kn-Port/Name
+│   ├── MeshCrypto.kt       节点身份、Kn2 HMAC 验签、家庭密钥派生、密钥解析
+│   ├── MeshWire.kt         节点间 JSON 报文（含 SyncManifest / RecordsPayload）
+│   ├── PeerRegistry.kt     按 nodeId 主键的线程安全名册 + MeshGuard（Kn2 验签/防重放）
+│   ├── SyncForegroundService.kt 可选前台保活服务 + WifiLock（dataSync）
 │   ├── SyncResult.kt       同步结果的结构化事实（SyncPart / SyncError）
-│   └── LanDiscovery.kt     /24 网段 TCP 扫活
+│   └── LanDiscovery.kt     优先 WiFi/以太网 /24 网段的并发扫活
 ├── update/
 │   ├── UpdateChecker.kt    GitHub Releases 查询 + 版本比较 + APK 下载/校验
 │   └── UpdateInstaller.kt  FileProvider + ACTION_VIEW 拉起系统安装器
@@ -95,14 +94,14 @@ app/src/main/java/io/github/Calvariaa/kitchennotes/
 
 ```
 filesDir/store/
-  repo/                        git 工作区
-    dishes/<uuid>.json         一菜一文件（合并粒度 = 文件）
+  repo/                        数据工作区（兼容历史路径）
+    dishes/<uuid>.json         一菜一文件（含 deleted=true 墓碑）
     menus/<uuid>.json          一顿饭一条记录（含打分），同样一文件一餐
-    menus/.gitkeep             空目录占位，git 不跟踪空目录
     images/yyyy/MM/<sha8>.jpg  内容散列命名，天然去重
-    .git/
-  node.git/                    本机裸仓库（对端 fetch/push 的对象，只有这一份）
-  mesh/                        保留目录（P2P 运行时数据）
+  sync_base/
+    dishes/<uuid>.json         三方合并基线（共同祖先快照）
+    menus/<uuid>.json          三方合并基线
+  conflicts/                   同字段冲突时的落败方备份 + merge.log
   updates/                     下载下来的更新 APK（装完删）
   settings.json  identity.json  family.json  peers.json
 ```
@@ -110,63 +109,20 @@ filesDir/store/
 `family.json` 里存 `MeshGroup(name, secret, joinedAt)`，**不再有 role/hostAddress/token**；
 `peers.json` 是 `List<Peer>`（nodeId / 公钥 / 地址 / 最后见到时间 / 是否已对齐）。
 
-## 同步模型
+## 同步模型（Route B）
 
-**全互联 P2P（full mesh）：没有主机，没有成员，每个装的设备都是节点。**
+**全互联 P2P（full mesh）：没有主机，没有裸仓库，每个设备都是无状态 HTTP/JSON 对等节点。**
 
 - **节点身份 = SSH 密钥**。`identity.json` 里那对 RSA-2048 就是这台设备的身份，
-  `nodeId = "SHA256:" + base64(sha256(公钥 blob))`（去掉 padding）。公钥即名片，私钥不出口。
-- **每个节点都在 7411 上跑同一个 `MeshServer`**：`/node.git`（smart HTTP）、`/mesh/join`、
-  `/mesh/info`、`/mesh/hello`。谁都不是「服务端」，谁都能被别人连。
-- **每个节点有自己的裸仓库 `node.git`**，它是「我这条链看到的世界」。
-  工作区 `repo/` 编辑后 → `commitAll` → `pushWorkspaceToBare()` 镜像进 `node.git`；
-  对端 push 进来 → `postReceive` 后台 `pullBareIntoWorkspace()` 回灌到工作区。
-- **两两同步**：`MeshSync.syncAll` 对名册里每个对端跑 `fetch → merge → push`，
-  串行执行（JGit 对同一仓库并发会抢 lock，家用 3–5 台串行完全够快）。
-- **家庭密钥 `secret`** 是成员资格的根：`groupTag = HMAC(secret,"kn-group-tag")` 用来
-  快速认出「是不是一家」，`inviteCode = HMAC(secret,"kn-invite")` 派生 8 位加入码。
-  加入码是**派生**的，不是存的 —— 换设备只要 secret 还在，码就不变。
-  UI 侧取它的方式是 `vm.inviteCodeOf(group)`，**`group` 必须是组合里
-  `collectAsState()` 拿到的那份**。原因见坑 22：`StateFlow.value` 不是快照状态，
-  读它不建立订阅，刚建完家庭那一下会渲染成空码，重启 App 才出现。`selfNodeId` 同理
-  （`selfNodeIdOf(identity)`）。
-- **加入流程**：新节点扫描 `/24` → `GET /mesh/hello`（唯一不验签的探针，只回
-  app/version/nodeId/名字/是否有组）→ 选定目标后 `POST /mesh/join`，带上自己的公钥和加入码 →
-  对方验码通过，用**加入者的公钥**把 secret 封（RSA-OAEP-SHA256）回 `sealedSecret`，
-  并附上**它自己的** nodeId/公钥/端口与它认识的名册。
-- **请求鉴权三层**（`MeshGuard`）：① `SHA256withRSA` 验签，证明持有私钥；
-  ② 公钥必须在本地名册里，证明是这个家的；③ 时间戳 5 分钟内 + nonce 未用过，挡重放。
-  头格式 `Authorization: Kn1 <nodeId> <timeMs> <nonce> <sig>`，签名内容
-  `"KN1\n<scope>\n<timeMs>\n<nonce>"`。`/node.git*` 全部共用 scope `"git"`。
-- **名册靠通话补齐**：没有广播通道，所以每次同步顺手 `GET /mesh/info` 拉对端名册，
-  把「它认识的人」和自己并进来，地址自然收敛。
-- 菜谱（`dishes/`）和菜单（`menus/`）在同一个 git 工作区里，一次 `commitAll` 同时提交两边。
-  但**每个改动点都必须显式调 `commitAndPush`**——新建/编辑/删除已有，菜单侧
-  `createMenu` / `toggleMenuRecipe` / `setMenuSlot` / `setMenuDate` /
-  `toggleMenuStaple` / `setMenuNote` 也都接了；漏掉任何一个，那类改动就只落在
-  本地磁盘、不会进 git，直到下一次全量 `commitAll`（定时同步）才补上。
-- **定时同步**：`ViewModel.restartAutoSync()` 按 `autoSyncMinutes` 起轮询协程，
-  都走 `runSync(silent=true)`；静默时只在拉到新数据或发生仲裁才弹提示，
-  网络错误完全静默。`updateSettings` 改同步相关设置时会重建这个协程。
-  没加家庭组时协程不起，省电。
-- **UI 自动刷新**：对端 push → `postReceive` 后台 `pullBareIntoWorkspace` →
-  `MeshServer.onWorkspacePulled` 回调 → `reload()`。家人改完的瞬间就能看到，
-  不用等下次手动同步。这个回调对**每个**节点都要接（包括当初「创建家庭」的那台）。
-- **冲突仲裁覆盖两边**：`resolveConflictsKeepingNewest()` 同时扫 `dishes/` 和
-  `menus/`（都在 `resolveDir(dir, label)` 里）。只扫 dishes 的话，
-  两边同时改同一餐会让菜单 JSON 带冲突标记，反序列化失败被 `runCatching` 吞掉，
-  表现为「菜单凭空消失」。真正的合并是 `sync/ConflictResolver.kt` 的
-  **字段级三方合并**（按行切段 + 逐字段比 ours/base/theirs），见坑 40/42。
-  被覆盖的版本一律备份到 `files/store/conflicts/<id>-<时间戳>.json`。
-- **所有动仓库的地方都持 `GitLock.mutex`**（`sync/GitLock.kt`）：`syncAll` 整轮、
-  `commitAndPush` 的提交+镜像、`postReceive` 后台回灌、`ensureBare`、建组/加入/`seedIfEmpty`。
-  并发就是抢 `index.lock`，异常会被 `runCatching` 吞掉 → 静默丢数据（坑 38）。
-  `Mutex` 不可重入，`syncAll` 已持锁时别再套一层。
-- **回灌不造空提交**：`pullBareIntoWorkspace` 复用 `commitAll`（它自己判空），
-  `syncOne` 的 `pulled` 是「合并前对方领先我几个提交」。否则两个节点互相追着造空提交，
-  永不收敛，UI 永远报「拉取 N 个提交」（坑 39）。
-- 启动：`boot()` 里只要有家庭组就把节点服务拉起来再同步一轮（顺序不能反：
-  服务不起对端推不进来，不先同步上次的数据要等第一次轮询）。
+  `nodeId = "SHA256:" + base64(sha256(公钥 blob))`（去掉 padding）。
+- **每个节点都在 7411 上跑同一个 `MeshServer`**：`/mesh/hello`、`/mesh/join`、
+  `/mesh/info`、`/sync/manifest`、`/sync/records/fetch`、`/sync/records/push`、`/sync/image`。
+- **增量同步流程**：`MeshSync.syncAll` 对每个在线对端串行拉取 `SyncManifest`（含 `dishes`/`menus` 的 `updatedAt` + 规范化内容哈希 `hash`，以及 `images` 列表）→ 先同步缺失图片 → 拉取缺失/变更记录并持 `SyncLock.mutex` 用 `sync_base/` 做字段级三方合并 → 把本地更新或合并结果推回对端 → 刷新名册（过滤 `selfNodeId`）。
+- **绝不跨网络持锁**：`SyncLock.mutex` 仅保护本地文件读写与合并，不在持有时发 HTTP 请求，避免两台设备互同步时产生分布式死锁。
+- **家庭密钥 `secret` 与 `Kn2` 鉴权**：加入时仍由 `inviteCode` + RSA-OAEP 加密分发 `secret`；后续所有同步请求改用 `Authorization: Kn2 <nodeId> <timeMs> <nonce> <hmacHex>`（基于 `secret` 对方法/路径/nodeId/时间/nonce 做 HMAC-SHA256），携带 `X-Kn-Port` 和 `X-Kn-Name`。任何持有同一 `secret` 的家庭成员首次连入即自动登记进名册，不再因三方未直连而被拒 403。
+- **自动重发现与前台保活**：对端失联时 `MeshSync` 自动重扫 WiFi `/24` 网段并按 `groupTag` 更新漂移 IP；`onAppResumed()` 自动恢复服务端监听并防抖同步；设置页提供可选「后台保持节点在线」（`SyncForegroundService` + `WifiLock`）。
+- **定时同步与改后推送**：`ViewModel.restartAutoSync()` 在启动、建组、加入后都会启动；本地修改走防抖合并的 `schedulePushAfterEdit()`。
+- **冲突仲裁**：`ConflictResolver.mergeThreeWay()` 按排序键做对称三方合并（含 `updatedAt` 打平时的规范化 JSON 对称裁决），同字段撞车才弹窗提醒，落败方备份到 `files/store/conflicts/`。
 
 ## i18n
 
