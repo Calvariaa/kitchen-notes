@@ -2,7 +2,9 @@ package io.github.Calvariaa.kitchennotes.data
 
 import android.content.Context
 import android.util.Log
+import io.github.Calvariaa.kitchennotes.sync.SyncLock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -58,14 +60,21 @@ class MenuRepository(private val ctx: Context) {
     // ---------------------------------------------------------------- 写
 
     suspend fun upsert(menu: Menu): Menu = withContext(Dispatchers.IO) {
-        atomicWrite(File(dir(), "${menu.id}.json"), json.encodeToString(Menu.serializer(), menu).toByteArray())
-        menu
+        SyncLock.mutex.withLock {
+            atomicWrite(File(dir(), "${menu.id}.json"), json.encodeToString(Menu.serializer(), menu).toByteArray())
+            menu
+        }
     }
 
     suspend fun softDelete(id: String) = withContext(Dispatchers.IO) {
-        val existing = get(id) ?: return@withContext
-        upsert(existing.copy(deleted = true, updatedAt = System.currentTimeMillis()))
-        Unit
+        SyncLock.mutex.withLock {
+            val f = File(dir(), "$id.json")
+            val existing = if (f.exists()) runCatching { json.decodeFromString<Menu>(f.readText()) }.getOrNull() else null
+            if (existing != null) {
+                val deleted = existing.copy(deleted = true, updatedAt = System.currentTimeMillis())
+                atomicWrite(f, json.encodeToString(Menu.serializer(), deleted).toByteArray())
+            }
+        }
     }
 
     /**

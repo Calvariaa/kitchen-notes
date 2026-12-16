@@ -46,6 +46,8 @@ class MiniHttpServer(private val port: Int) {
 
     val isRunning: Boolean get() = running.get()
 
+    val actualPort: Int get() = socket?.localPort ?: port
+
     /** @throws IOException 端口被占用等，调用方负责转成 UI 文案 */
     fun start() {
         val ss = ServerSocket()
@@ -109,7 +111,16 @@ class MiniHttpServer(private val port: Int) {
             headers.getOrPut(name.lowercase()) { mutableListOf() }.add(value)
         }
 
-        val body = readBody(input, headers)
+        val body = try {
+            if (headers["expect"]?.any { it.equals("100-continue", ignoreCase = true) } == true) {
+                output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                output.flush()
+            }
+            readBody(input, headers)
+        } catch (e: BodyTooLargeException) {
+            writePlain(output, 413, e.message ?: "payload too large")
+            return
+        }
 
         val call = HttpCall(
             method = method,
@@ -119,7 +130,7 @@ class MiniHttpServer(private val port: Int) {
             headers = headers,
             body = body,
             remote = client.inetAddress?.hostAddress ?: "0.0.0.0",
-            localPort = port,
+            localPort = actualPort,
         )
 
         val handler = routes.entries
@@ -188,6 +199,7 @@ class MiniHttpServer(private val port: Int) {
         if (chunked) return readChunked(input)
         val len = headers["content-length"]?.firstOrNull()?.toLongOrNull() ?: return ByteArray(0)
         if (len <= 0) return ByteArray(0)
+        if (len > MAX_BODY) throw BodyTooLargeException("body exceeds $MAX_BODY bytes")
         val out = ByteArray(len.toInt())
         var off = 0
         while (off < out.size) {
@@ -218,6 +230,7 @@ class MiniHttpServer(private val port: Int) {
                 if (n < 0) break
                 off += n
             }
+            if (out.size() + off > MAX_BODY) throw BodyTooLargeException("chunked body exceeds $MAX_BODY bytes")
             out.write(chunk, 0, off)
             readLine(input) // chunk 末尾的 CRLF
         }
@@ -255,6 +268,7 @@ class MiniHttpServer(private val port: Int) {
     companion object {
         private const val TAG = "MiniHttpServer"
         private const val MAX_HEAD = 64 * 1024
+        private const val MAX_BODY = 32 * 1024 * 1024
 
         internal fun reason(code: Int): String = when (code) {
             200 -> "OK"
@@ -263,10 +277,15 @@ class MiniHttpServer(private val port: Int) {
             400 -> "Bad Request"
             403 -> "Forbidden"
             404 -> "Not Found"
+            409 -> "Conflict"
+            413 -> "Payload Too Large"
             500 -> "Internal Server Error"
+            503 -> "Service Unavailable"
             else -> "Status"
         }
     }
+
+    private class BodyTooLargeException(message: String) : IOException(message)
 }
 
 /**
@@ -296,6 +315,7 @@ class HttpCall(
 
     /** 定长响应：状态行 + 头 + 体，一次写完 */
     fun respond(code: Int, contentType: String?, bytes: ByteArray) {
+        if (committed) return
         val out = output ?: return
         val head = buildString {
             append("HTTP/1.1 ").append(code).append(' ').append(MiniHttpServer.reason(code)).append("\r\n")
@@ -322,6 +342,7 @@ class HttpCall(
      * 用固定长度会截断（把 -1 当长度写死是经典错误）。
      */
     fun streamHeaders(code: Int, contentType: String?): ChunkedOutput? {
+        if (committed) return null
         val out = output ?: return null
         val head = buildString {
             append("HTTP/1.1 ").append(code).append(' ').append(MiniHttpServer.reason(code)).append("\r\n")

@@ -1,6 +1,7 @@
 package io.github.Calvariaa.kitchennotes.sync
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -130,7 +131,7 @@ internal object ConflictResolver {
      * 两侧都会解析失败，仲裁退化成「都不写」，文件又回到永久冲突态。
      * 现实里 git 生成的冲突文本本来就可能是这种形态，所以这里必须容错。
      */
-    private fun updatedAtOf(json: String): Long? = runCatching {
+    internal fun updatedAtOf(json: String): Long? = runCatching {
         val cleaned = TRAILING_COMMA.replace(json, "$1")
         val obj = Json.parseToJsonElement(cleaned) as JsonObject
         (obj["updatedAt"] as? JsonPrimitive)?.longOrNull
@@ -163,6 +164,20 @@ internal object ConflictResolver {
      *
      * @return true 表示 ours 胜出
      */
+    internal fun canonicalJson(raw: String): String? =
+        parseObject(raw)?.let { canonicalElement(it) }
+
+    internal fun contentHash(raw: String): String =
+        MeshCrypto.sha256Hex((canonicalJson(raw) ?: raw.trim()).toByteArray(Charsets.UTF_8)).take(16)
+
+    private fun canonicalElement(el: JsonElement): String = when (el) {
+        is JsonObject -> el.keys.sorted().joinToString(",", "{", "}") { k ->
+            "${JsonPrimitive(k)}:${canonicalElement(el[k]!!)}"
+        }
+        is JsonArray -> el.joinToString(",", "[", "]") { canonicalElement(it) }
+        else -> el.toString()
+    }
+
     private fun oursWinsTie(
         oursKey: String?,
         theirsKey: String?,
@@ -173,9 +188,10 @@ internal object ConflictResolver {
         if (oursKey != null && theirsKey != null && oursKey != theirsKey) {
             return oursKey > theirsKey
         }
-        // 拿不到提交（空仓库、手工调用）时退一步比正文：
-        // 两个候选文本在两边设备上是同一对，比较结果同样可复现。
-        return oursRaw >= theirsRaw
+        // 拿不到提交时退一步比规范化正文：按键排序+去空白，保证两端比较结果对称
+        val oursCanon = canonicalJson(oursRaw) ?: oursRaw
+        val theirsCanon = canonicalJson(theirsRaw) ?: theirsRaw
+        return oursCanon >= theirsCanon
     }
 
     /**
@@ -199,7 +215,9 @@ internal object ConflictResolver {
             oursAt == null -> theirsRaw to false
             theirsAt == null -> oursRaw to true
             // 打平走确定性裁决，别再固定偏向 ours（会让两台设备选出不同结果）
-            oursAt == theirsAt -> oursRaw to oursWinsTie(oursKey, theirsKey, oursRaw, theirsRaw)
+            oursAt == theirsAt ->
+                if (oursWinsTie(oursKey, theirsKey, oursRaw, theirsRaw)) oursRaw to true
+                else theirsRaw to false
             oursAt > theirsAt -> oursRaw to true
             else -> theirsRaw to false
         }
@@ -250,6 +268,7 @@ internal object ConflictResolver {
         val conflicts: List<String>,
         val autoMerged: List<String>,
         val merged: Boolean,
+        val theirsNewer: Boolean = false,
     )
 
     /**
@@ -295,21 +314,33 @@ internal object ConflictResolver {
         val autoMerged = mutableListOf<String>()
         val out = LinkedHashMap<String, JsonElement>()
 
-        for (key in ours.keys + theirs.keys + (base?.keys ?: emptySet())) {
+        for (key in (ours.keys + theirs.keys + (base?.keys ?: emptySet())).sorted()) {
             if (key == "updatedAt") continue
             val o = ours[key]
             val t = theirs[key]
             val b = base?.get(key)
             when {
-                o == t -> out[key] = o ?: t!!                      // 两边一样
-                b != null && o == b -> {                            // 只有对方改了
-                    out[key] = t!!; autoMerged += key
+                o == t -> {
+                    if (o != null) out[key] = o
                 }
-                b != null && t == b -> {                            // 只有我改了
-                    out[key] = o!!; autoMerged += key
+                b != null && o == b -> {                            // 只有对方改了（含删除）
+                    if (t != null) out[key] = t
+                    autoMerged += key
                 }
-                o == null -> { out[key] = t!!; autoMerged += key }
-                t == null -> { out[key] = o; autoMerged += key }
+                b != null && t == b -> {                            // 只有我改了（含删除）
+                    if (o != null) out[key] = o
+                    autoMerged += key
+                }
+                o == null -> {
+                    if (t != null) {
+                        out[key] = t
+                        autoMerged += key
+                    }
+                }
+                t == null -> {
+                    out[key] = o
+                    autoMerged += key
+                }
                 else -> {
                     // 三者互不相同 → 真冲突，取较新那份，但记下来让用户知道
                     out[key] = if (theirsNewer) t else o
@@ -317,8 +348,8 @@ internal object ConflictResolver {
                 }
             }
         }
-        // updatedAt 取较大值：合并结果比任何一侧都新，下一轮不会又被判成冲突
-        val maxAt = maxOf(updatedAtOfObj(ours) ?: 0L, updatedAtOfObj(theirs) ?: 0L)
+        // updatedAt 取较大值并放在末尾：两端键序完全一致，合并结果哈希天然相同
+        val maxAt = maxOf(oursAt, theirsAt)
         out["updatedAt"] = JsonPrimitive(maxAt)
 
         val text = buildString {
@@ -337,10 +368,11 @@ internal object ConflictResolver {
             conflicts = conflicts,
             autoMerged = autoMerged,
             merged = conflicts.isEmpty(),
+            theirsNewer = theirsNewer,
         )
     }
 
-    private fun parseObject(raw: String): JsonObject? = runCatching {
+    internal fun parseObject(raw: String): JsonObject? = runCatching {
         Json.parseToJsonElement(TRAILING_COMMA.replace(raw, "$1")) as JsonObject
     }.getOrNull()
 

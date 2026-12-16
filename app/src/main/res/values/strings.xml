@@ -147,7 +147,7 @@
     <string name="settings_language_en">English</string>
 
     <string name="settings_section_sync">Family sync</string>
-    <string name="settings_sync_intro">Everyone on the same Wi-Fi is a peer: each device keeps a full copy and syncs directly with the others. No host, no single point of failure. Under the hood it is a real git repo — one file per dish — and every device signs its requests with its SSH key.</string>
+    <string name="settings_sync_intro">Everyone on the same Wi-Fi is a peer: each device keeps a full copy and syncs directly over HTTP/JSON with HMAC authentication. No host, no single point of failure.</string>
     <string name="settings_host_running">This device is a peer (listening)</string>
     <string name="settings_host_stopped">This device is a peer (not listening)</string>
     <string name="settings_host_addresses">Other devices reach you at:</string>
@@ -165,6 +165,8 @@
     <string name="settings_push_after_edit">Push right after edits</string>
     <string name="settings_auto_sync">Auto-sync every 5 min</string>
     <string name="settings_auto_sync_desc">Also syncs when other family members edit</string>
+    <string name="settings_keep_online">Keep node online in background</string>
+    <string name="settings_keep_online_sub">Show a persistent notification so family members can sync while this screen is off</string>
 
     <string name="settings_section_identity">My identity</string>
     <string name="settings_ssh_fingerprint">SSH public key fingerprint</string>
@@ -227,7 +229,8 @@
     <string name="settings_storage_value">%1$d recipes · %2$s MB of images</string>
     <string name="settings_theme_choice">%1$s</string>
 
-        <string name="sync_node_starting">Starting this device’s node…</string>
+    <string name="sync_node_starting">Starting this device’s node…</string>
+    <string name="sync_node_restarted">Node service restarted</string>
     <string name="sync_node_failed">Node did not start</string>
     <string name="sync_group_created">Family group created — share the join code with your family</string>
     <string name="sync_group_renamed">Family group renamed</string>
@@ -242,7 +245,7 @@
     <string name="join_no_group">Not in a group yet</string>
 
 <!-- ==================== sync results / errors ==================== -->
-    <string name="sync_part_pulled">pulled %1$d commits</string>
+    <string name="sync_part_pulled">pulled %1$d updates</string>
     <string name="sync_part_conflicts">merged %1$d conflicts (kept the newer)</string>
     <string name="conflict_title">Merge results</string>
     <string name="conflict_intro_lost">Both phones changed the same fields. The newer version was kept, the other is saved as a backup.</string>
@@ -254,7 +257,7 @@
     <string name="conflict_kind_menu">Menu</string>
     <string name="conflict_backup_hint">Backups are in files/store/conflicts/ on this device.</string>
     <string name="conflict_ok">Got it</string>
-    <string name="sync_part_pushed">local changes pushed</string>
+    <string name="sync_part_pushed">pushed %1$d updates</string>
     <string name="sync_part_up_to_date">already up to date</string>
     <string name="sync_part_adopted_empty">joined “%1$s” (no recipes yet)</string>
     <string name="sync_err_fetch">Pull failed: %1$s</string>
@@ -268,7 +271,11 @@
     <string name="sync_err_missing_fields">Missing email or public key</string>
     <string name="sync_err_port">Port %1$s is taken or refused by the system: %2$s</string>
     <string name="sync_err_unexpected">Could not start the node: %1$s</string>
-    <string name="sync_err_repo">Could not prepare the local git repo: %1$s</string>
+    <string name="sync_err_repo">Could not prepare the local sync store: %1$s</string>
+    <string name="sync_err_auth">Authentication failed (%1$s) — verify join group or device clock</string>
+    <string name="sync_service_channel">Family sync</string>
+    <string name="sync_service_title">Kitchen Notes sync active</string>
+    <string name="sync_service_text">Listening on local Wi-Fi for family devices</string>
 
     <!-- ==================== AI errors ==================== -->
     <string name="ai_err_missing_key">No API key yet — add one under Settings → AI service</string>

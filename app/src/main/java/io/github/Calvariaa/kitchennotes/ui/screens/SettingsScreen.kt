@@ -76,7 +76,11 @@ import io.github.Calvariaa.kitchennotes.ui.components.SectionTitle
 import io.github.Calvariaa.kitchennotes.ui.components.SoftBox
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import android.Manifest
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import io.github.Calvariaa.kitchennotes.BuildConfig
 import io.github.Calvariaa.kitchennotes.diag.CrashLog
 import io.github.Calvariaa.kitchennotes.ui.components.MarkdownText
@@ -125,6 +129,9 @@ fun SettingsScreen(
     var showHostNameDialog by remember { mutableStateOf(false) }
     // 清空崩溃日志后要重新读一次；用计数当 key 触发重算
     var crashVersion by remember { mutableStateOf(0) }
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
 
     // 用户可能被我们送去「安装未知应用」设置页，回来时要把没走完的安装接上。
     // 用 Activity 的 RESUME 生命周期做触发点：比轮询权限状态省电，也比要求用户
@@ -535,7 +542,7 @@ fun SettingsScreen(
                                 shape = RoundedCornerShape(12.dp),
                             ) { Text(stringResource(R.string.settings_sync_now)) }
                             OutlinedButton(
-                                onClick = { identity?.let { vm.createGroup(it, g.name) } },
+                                onClick = { vm.restartNodeServer() },
                                 shape = RoundedCornerShape(12.dp),
                             ) { Text(stringResource(R.string.settings_restart_host)) }
                             TextButton(onClick = { vm.leaveGroup() }) {
@@ -569,6 +576,17 @@ fun SettingsScreen(
                         subtitle = stringResource(R.string.settings_auto_sync_desc),
                         checked = settings.autoSyncMinutes > 0,
                         onChange = { v -> vm.updateSettings { it.copy(autoSyncMinutes = if (v) 5 else 0) } },
+                    )
+                    SettingSwitch(
+                        title = stringResource(R.string.settings_keep_online),
+                        subtitle = stringResource(R.string.settings_keep_online_sub),
+                        checked = settings.keepOnlineInBackground,
+                        onChange = { v ->
+                            if (v && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                            vm.setKeepOnlineInBackground(v)
+                        },
                     )
                 }
             }

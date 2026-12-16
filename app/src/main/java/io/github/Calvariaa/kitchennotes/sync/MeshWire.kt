@@ -79,6 +79,42 @@ data class JoinResponse(
     val peers: List<NodeInfo.PeerBrief> = emptyList(),
 )
 
+// ------------------------------------------------------------ Route B 增量同步报文
+
+@Serializable
+data class RecordMeta(
+    val updatedAt: Long = 0L,
+    val hash: String = "",
+)
+
+@Serializable
+data class SyncManifest(
+    val nodeId: String = "",
+    val name: String = "",
+    val port: Int = 0,
+    val dishes: Map<String, RecordMeta> = emptyMap(),
+    val menus: Map<String, RecordMeta> = emptyMap(),
+    val images: List<String> = emptyList(),
+)
+
+@Serializable
+data class FetchRecordsRequest(
+    val dishes: List<String> = emptyList(),
+    val menus: List<String> = emptyList(),
+)
+
+@Serializable
+data class RecordsPayload(
+    val dishes: Map<String, String> = emptyMap(),
+    val menus: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class PushRecordsResponse(
+    val applied: Int = 0,
+    val merged: RecordsPayload = RecordsPayload(),
+)
+
 object MeshWire {
     val json = Json {
         prettyPrint = false
@@ -92,6 +128,30 @@ object MeshWire {
 
     fun decodeJoinRequest(body: String): JoinRequest? =
         runCatching { json.decodeFromString(JoinRequest.serializer(), body) }.getOrNull()
+
+    fun encodeManifest(manifest: SyncManifest): String =
+        json.encodeToString(SyncManifest.serializer(), manifest)
+
+    fun decodeManifest(body: String): SyncManifest? =
+        runCatching { json.decodeFromString(SyncManifest.serializer(), body) }.getOrNull()
+
+    fun encodeFetchRequest(req: FetchRecordsRequest): String =
+        json.encodeToString(FetchRecordsRequest.serializer(), req)
+
+    fun decodeFetchRequest(body: String): FetchRecordsRequest? =
+        runCatching { json.decodeFromString(FetchRecordsRequest.serializer(), body) }.getOrNull()
+
+    fun encodeRecordsPayload(payload: RecordsPayload): String =
+        json.encodeToString(RecordsPayload.serializer(), payload)
+
+    fun decodeRecordsPayload(body: String): RecordsPayload? =
+        runCatching { json.decodeFromString(RecordsPayload.serializer(), body) }.getOrNull()
+
+    fun encodePushResponse(resp: PushRecordsResponse): String =
+        json.encodeToString(PushRecordsResponse.serializer(), resp)
+
+    fun decodePushResponse(body: String): PushRecordsResponse? =
+        runCatching { json.decodeFromString(PushRecordsResponse.serializer(), body) }.getOrNull()
 
     fun infoBody(
         identity: UserIdentity,

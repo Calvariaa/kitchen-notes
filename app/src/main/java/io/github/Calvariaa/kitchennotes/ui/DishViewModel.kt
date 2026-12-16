@@ -34,11 +34,11 @@ import io.github.Calvariaa.kitchennotes.diag.DebugSnapshot
 import io.github.Calvariaa.kitchennotes.diag.DiagLog
 import io.github.Calvariaa.kitchennotes.sync.ConflictReport
 import io.github.Calvariaa.kitchennotes.sync.DiscoveredNode
-import io.github.Calvariaa.kitchennotes.sync.GitLock
 import io.github.Calvariaa.kitchennotes.sync.MeshApi
 import io.github.Calvariaa.kitchennotes.sync.MeshCrypto
 import io.github.Calvariaa.kitchennotes.sync.SshKeyFactory
 import io.github.Calvariaa.kitchennotes.sync.SyncError
+import io.github.Calvariaa.kitchennotes.sync.SyncForegroundService
 import io.github.Calvariaa.kitchennotes.ui.i18n.UiText
 import io.github.Calvariaa.kitchennotes.ui.i18n.toUiText
 import io.github.Calvariaa.kitchennotes.update.UpdateError
@@ -51,7 +51,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -245,6 +244,8 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
 
     /** 定时同步协程；设置里改了间隔或开关时要重建 */
     private var autoSyncJob: Job? = null
+    private var pushAfterEditJob: Job? = null
+    private var lastResumeSyncAt: Long = 0L
 
     /**
      * 按 [AppSettings.autoSyncMinutes] 启动（或重启）定时同步。0 = 关。
@@ -328,27 +329,32 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
             _identity.value = app.identity()
             _settings.value = app.settings.get()
             _group.value = app.settings.group()
-            _identity.value?.let { id ->
-                withContext(Dispatchers.IO) { runCatching { app.gitRepo.ensureInitialized(id) } }
+
+            app.meshServer.onPeerChange = { report ->
+                reload()
+                viewModelScope.launch { refreshPeers() }
+                if (report.needsAttention) _conflictToShow.value = report
             }
+            app.meshServer.onPeersUpdated = {
+                viewModelScope.launch { refreshPeers() }
+            }
+
             reload()
+            refreshPeers()
             _loading.value = false
             _booted.value = true
 
-            // 定时同步要等工作区就绪后再起；间隔/开关变了会重建
             restartAutoSync()
 
-            // 已经是某个家的成员：开机就把本机节点服务拉起来（人人都是服务端），
-            // 然后同步一轮。这两步顺序不能反 —— 服务不起，对端推不进来；
-            // 不先同步，对端上次推的数据要等第一次定时轮询才出现。
             val g = _group.value
             val id = _identity.value
             if (g != null && id != null) {
                 startNodeServing(id, g)
+                if (_settings.value.keepOnlineInBackground) {
+                    SyncForegroundService.start(app.baseContext)
+                }
                 if (_settings.value.syncOnLaunch) runSync(silent = true)
             }
-            // 启动时静默查一次新版：只有真有更新才会出横幅，
-            // 未命中时不写任何状态，列表页看起来和没有这个功能一样
             if (_settings.value.checkUpdateOnLaunch) {
                 checkUpdate(silent = true)
             }
@@ -482,7 +488,7 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
                 return@launch
             }
             refreshDerivedMenus()
-            commitMessage?.let { commitAndPush(it) }
+            if (commitMessage != null) schedulePushAfterEdit()
         }
     }
 
@@ -498,8 +504,7 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
         _menus.value = (_menus.value + menu).sortedWith(menuOrder)
         viewModelScope.launch {
             withContext(Dispatchers.IO) { app.menus.upsert(menu) }
-            // 新建菜单也要同步，否则另一台设备看不到这顿饭
-            commitAndPush("menu:add $id")
+            schedulePushAfterEdit()
         }
         return id
     }
@@ -540,8 +545,8 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
         noteSaveJob = viewModelScope.launch {
             delay(NOTE_SAVE_DEBOUNCE_MS)
             withContext(Dispatchers.IO) { app.menus.upsert(next) }
-            // 防抖落盘后再提交，避免每个按键都触发一次网络往返
-            commitAndPush("menu:note $menuId")
+            // 防抖落盘后再推送，避免每个按键都触发一次网络往返
+            schedulePushAfterEdit()
         }
     }
 
@@ -576,7 +581,7 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { app.menus.softDelete(menu.id) }
             refreshDerivedMenus()
-            commitAndPush("menu:delete ${menu.id}")
+            schedulePushAfterEdit()
         }
     }
 
@@ -608,7 +613,7 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { app.recipes.softDelete(recipe.id) }
             reload()
-            commitAndPush("recipe:delete ${recipe.id}")
+            schedulePushAfterEdit()
         }
     }
 
@@ -617,7 +622,7 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
             val updated = recipe.copy(updatedAt = System.currentTimeMillis())
             withContext(Dispatchers.IO) { app.recipes.upsert(updated) }
             reload()
-            commitAndPush("recipe:edit ${recipe.id}")
+            schedulePushAfterEdit()
         }
     }
 
@@ -754,7 +759,7 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
             withContext(Dispatchers.IO) { app.recipes.upsert(recipe) }
             _draft.value = null
             reload()
-            commitAndPush("recipe:add ${recipe.id}")
+            schedulePushAfterEdit()
         }
     }
 
@@ -923,14 +928,6 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
      */
     private suspend fun startNodeServing(id: UserIdentity, group: MeshGroup) {
         val srv = app.meshServer
-        srv.onPeerChange = { report ->
-            // 对端推完、工作区已合并 → 立刻刷新 UI，用户不用等下次手动同步
-            reload()
-            viewModelScope.launch { refreshPeers() }
-            // 回灌时也可能盖掉了本机刚存的东西。这条路径在后台线程，
-            // 不在这里冒泡的话，用户就完全不知道自己的改动被换掉了。
-            if (report.needsAttention) _conflictToShow.value = report
-        }
         srv.setGroupName(group.name)
         srv.updateGroup(group)
         srv.start(id, group)
@@ -948,40 +945,76 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
             .onSuccess { _peers.value = it }
     }
 
-    /**
-     * 创建家庭：本机成为第一个节点。
-     *
-     * @param groupName 家庭组名。调用方负责取本地化默认值（Compose 层能拿到 Resources），
-     *   ViewModel 不该在这里编一个「我家厨房」—— 英文界面上会露出中文。
-     */
     fun createGroup(id: UserIdentity, groupName: String) {
         viewModelScope.launch {
             _syncMessage.value = UiText.of(R.string.sync_node_starting)
             try {
                 val group = app.groupManager.create(id, groupName)
                 _group.value = group
-                app.seedIfEmpty(id)
                 startNodeServing(id, group)
                 refreshPeers()
                 reload()
-                // 不要把 startNodeServing 写好的失败原因盖掉。
-                // 它设的是「端口 7411 被占用：BindException ...」这种能直接照做的信息，
-                // 而这里如果无条件写 sync_group_created / sync_node_failed，用户就只看到
-                // 一句「节点启动失败」，既不知道是端口还是权限，也没法自救。
-                if (_nodeServing.value && _syncMessage.value == null) {
+                restartAutoSync()
+                if (_settings.value.keepOnlineInBackground) {
+                    SyncForegroundService.start(app.baseContext)
+                }
+                if (_nodeServing.value) {
                     _syncMessage.value = UiText.of(R.string.sync_group_created)
                 }
             } catch (t: Throwable) {
-                // viewModelScope 没有异常处理器，这里漏一个 catch 就是整个进程闪退（坑 15）
                 Log.w(TAG, "createGroup failed", t)
                 _nodeServing.value = false
-                // 抛到这一层的异常没经过 MeshServer 的 catch，lastError 是空的，
-                // 只能把异常本身摆到界面上 —— 否则跟「端口占用」长得一模一样
                 _syncMessage.value = UiText.of(
                     R.string.sync_err_unexpected,
                     "${t.javaClass.simpleName}: ${t.message ?: ""}",
                 )
             }
+        }
+    }
+
+    /** 重启本机 HTTP 节点服务（保留家庭密钥与名册） */
+    fun restartNodeServer() {
+        viewModelScope.launch {
+            val id = _identity.value ?: return@launch
+            _syncMessage.value = UiText.of(R.string.sync_node_starting)
+            val ok = app.groupManager.restartServer(id)
+            val srv = app.meshServer
+            _nodeServing.value = ok
+            _nodeAddresses.value = if (ok) srv.addresses() else emptyList()
+            _syncMessage.value = if (ok) {
+                UiText.of(R.string.sync_node_restarted)
+            } else {
+                srv.lastError?.toUiText() ?: UiText.of(R.string.sync_node_failed)
+            }
+            if (ok) runSync(silent = true)
+        }
+    }
+
+    /** 应用回到前台时：确保监听恢复、刷新本机地址并触发防抖静默同步 */
+    fun onAppResumed() {
+        if (!_booted.value) return
+        val id = _identity.value ?: return
+        val g = _group.value ?: return
+        viewModelScope.launch {
+            if (!app.meshServer.running) {
+                startNodeServing(id, g)
+            } else {
+                _nodeServing.value = true
+                _nodeAddresses.value = app.meshServer.addresses()
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastResumeSyncAt >= 15_000L && !_syncing.value) {
+                lastResumeSyncAt = now
+                runSync(silent = true)
+            }
+        }
+    }
+
+    fun setKeepOnlineInBackground(enabled: Boolean) {
+        updateSettings { it.copy(keepOnlineInBackground = enabled) }
+        if (_group.value != null) {
+            if (enabled) SyncForegroundService.start(app.baseContext)
+            else SyncForegroundService.stop(app.baseContext)
         }
     }
 
@@ -999,8 +1032,6 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
             _scanning.value = true
             _discovered.value = emptyList()
             try {
-                // 这里读 _identity.value 是对的：它在协程里、不在组合里，
-                // 只需要「此刻的值」，不需要建立订阅
                 _discovered.value = app.lanDiscovery.scan(selfNodeIdOf(_identity.value))
             } catch (t: Throwable) {
                 Log.w(TAG, "scan failed", t)
@@ -1011,12 +1042,6 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
         }
     }
 
-    /**
-     * 加入家庭。申请方交出加入码，对端验过之后把家庭密钥用**我的公钥**封好回给我。
-     *
-     * 加入成功后本机立刻变成完整节点（也开服务、也能被别人连），
-     * 而不是像旧模型那样永远当只读成员。
-     */
     fun joinGroup(target: DiscoveredNode, inviteCode: String) {
         viewModelScope.launch {
             val id = _identity.value ?: return@launch
@@ -1028,7 +1053,13 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
                 startNodeServing(id, outcome.group)
                 refreshPeers()
                 reload()
-                // 同 createGroup：节点没起来时保留 startNodeServing 给出的具体原因
+                restartAutoSync()
+                if (_settings.value.keepOnlineInBackground) {
+                    SyncForegroundService.start(app.baseContext)
+                }
+                if (outcome.sync.conflictReport.needsAttention) {
+                    _conflictToShow.value = outcome.sync.conflictReport
+                }
                 if (_nodeServing.value) {
                     _syncMessage.value = UiText.of(R.string.sync_joined, outcome.group.name)
                 }
@@ -1042,12 +1073,9 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
         }
     }
 
-    /**
-     * 离开家庭。**保留本地菜谱** —— 用户可能只是想换个组或误触，
-     * 删数据是不可逆的伤害，而重建一个家庭只要再点一次。
-     */
     fun leaveGroup() {
         viewModelScope.launch {
+            SyncForegroundService.stop(app.baseContext)
             runCatching { app.groupManager.leave() }
             _group.value = null
             _peers.value = emptyList()
@@ -1055,6 +1083,8 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
             _nodeAddresses.value = emptyList()
             autoSyncJob?.cancel()
             autoSyncJob = null
+            pushAfterEditJob?.cancel()
+            pushAfterEditJob = null
             _syncMessage.value = UiText.of(R.string.sync_left)
         }
     }
@@ -1110,48 +1140,38 @@ class DishViewModel(private val app: AppGraph) : ViewModel() {
     }
 
     /**
-     * 本地改动后：提交 + 推给自己和其他节点。
-     *
-     * 每个用户动作都必须走这里。漏掉一个入口，那类改动就只落在本地磁盘、
-     * 不进 git，直到下一次全量同步才补上（坑 24 的反例是 createMenu）。
-     * P2P 下后果更深：别人那边看起来就是「这条记录凭空消失」。
+     * 本地改动落盘后触发的防抖静默同步（500ms 合并连续多次改动）。
      */
-    private fun commitAndPush(message: String) {
-        viewModelScope.launch {
-            val id = _identity.value ?: return@launch
-            val g = _group.value
-            // commit / 镜像 / 同步三步必须整体持锁：postReceive 的后台回灌和定时同步
-            // 都在同一个仓库上动 index.lock，不串行化就会有人静默失败（坑 38）
-            withContext(Dispatchers.IO) {
-                GitLock.mutex.withLock {
-                    runCatching { app.gitRepo.commitAll(id, message) }
-                    // 没加家庭也要镜像到本机裸仓库：之后建组时数据才现成可被拉取。
-                    // 镜像前可能先触发一次回灌（裸仓库里有工作区还没见过的提交时），
-                    // 那次合并要署名，所以这里先把它带上。
-                    app.meshRepo.identitySnapshot = id
-                    runCatching { app.meshRepo.pushWorkspaceToBare() }
+    private fun schedulePushAfterEdit() {
+        if (_group.value == null || !_settings.value.pushAfterEdit) return
+        pushAfterEditJob?.cancel()
+        pushAfterEditJob = viewModelScope.launch {
+            delay(500L)
+            if (_group.value == null || !_settings.value.pushAfterEdit) return@launch
+            val result = withContext(Dispatchers.IO) {
+                runCatching { app.sync(silent = true) }.getOrNull()
+            }
+            if (result != null) {
+                reload()
+                refreshPeers()
+                if (result.conflictReport.needsAttention) {
+                    _conflictToShow.value = result.conflictReport
                 }
             }
-            if (g == null) return@launch
-            if (!_settings.value.pushAfterEdit) return@launch
-            // syncAll 自己会加锁，这里不能再套一层（Mutex 不可重入）
-            withContext(Dispatchers.IO) {
-                runCatching { app.sync(silent = true) }
-            }
-            reload()
         }
     }
 
     fun regenerateSshKey() {
         viewModelScope.launch {
             val current = _identity.value ?: return@launch
-            DiagLog.w("Identity", "重新生成 SSH 节点密钥：nodeId 会变，家人要重新认识这台设备")
+            DiagLog.w("Identity", "重新生成 SSH 节点密钥：nodeId 会变")
             val (priv, pub) = withContext(Dispatchers.Default) {
                 SshKeyFactory.generateKeyPair(current.email)
             }
             val updated = current.copy(sshPrivateKeyPem = priv, sshPublicKey = pub)
             app.settings.saveIdentity(updated)
             _identity.value = updated
+            app.meshServer.updateIdentity(updated)
             _syncMessage.value = UiText.of(R.string.sync_key_regenerated)
         }
     }

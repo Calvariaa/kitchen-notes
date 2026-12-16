@@ -112,8 +112,13 @@ fun List<SyncPart>.toUiText(result: SyncResult): UiText {
     if (isEmpty()) return UiText.of(R.string.sync_part_up_to_date)
     // 每条单独渲染成字符串，再用当前语言的分隔符拼接
     val pieces = map { part ->
-        if (part == SyncPart.ADOPTED_EMPTY) UiText.of(part.resId, result.groupName)
-        else UiText.of(part.resId)
+        when (part) {
+            SyncPart.PULLED -> UiText.of(part.resId, result.pulledCommits)
+            SyncPart.PUSHED -> UiText.of(part.resId, result.pushedCommits)
+            SyncPart.CONFLICTS -> UiText.of(part.resId, result.conflictsResolved)
+            SyncPart.ADOPTED_EMPTY -> UiText.of(part.resId, result.groupName)
+            else -> UiText.of(part.resId)
+        }
     }
     return UiText.Join(pieces)
 }

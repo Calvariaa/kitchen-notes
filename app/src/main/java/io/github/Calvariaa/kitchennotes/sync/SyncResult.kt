@@ -79,10 +79,11 @@ class SyncError(
         MISSING_FIELDS(R.string.sync_err_missing_fields),
         PORT_UNAVAILABLE(R.string.sync_err_port),
         REPO_UNAVAILABLE(R.string.sync_err_repo),
+        AUTH_FAILED(R.string.sync_err_auth),
         ;
 
         /** 是否需要附带技术细节 */
         val wantsDetail: Boolean
-            get() = this in setOf(FETCH_FAILED, PUSH_FAILED, UNREACHABLE, PORT_UNAVAILABLE, REPO_UNAVAILABLE)
+            get() = this in setOf(FETCH_FAILED, PUSH_FAILED, UNREACHABLE, PORT_UNAVAILABLE, REPO_UNAVAILABLE, AUTH_FAILED)
     }
 }

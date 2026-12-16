@@ -1,42 +1,54 @@
 package io.github.Calvariaa.kitchennotes.sync
 
 import android.util.Log
-import io.github.Calvariaa.kitchennotes.diag.DiagLog
+import io.github.Calvariaa.kitchennotes.data.MeshGroup
 import io.github.Calvariaa.kitchennotes.data.Peer
 import io.github.Calvariaa.kitchennotes.data.SettingsStore
+import io.github.Calvariaa.kitchennotes.diag.DiagLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.net.URLDecoder
 
 /**
  * 已知节点名册。
  *
- * 它是**每台设备各自的视图**，不是全网共识：A 认识 B 不代表 C 认识 B，
- * 谁在线谁就被 `noteSeen` 刷新地址。合并靠 `nodeId`（公钥指纹），
- * 因为地址会变、名字能改，只有指纹不变。
- *
- * 为什么不放在 `family.json` 里：那份文件是「我属于哪个家」的稳定事实，
- * 而名册会因为设备上下线而频繁变动。混在一起写会让每次联网都重写家庭密钥
- * 所在的文件，一次写坏就是把全家锁在门外。
+ * 严格以 `nodeId`（SSH 公钥指纹）为主键，不用 `email` 去重 ——
+ * 同一个人两台手机填同一邮箱时绝不会互相顶掉。
  */
 class PeerRegistry(
-    private val settings: SettingsStore,
+    private val loadFn: () -> List<Peer>,
+    private val saveFn: (List<Peer>) -> Unit,
+    private val allowLoopback: Boolean = false,
 ) {
-    @Volatile
+    constructor(settings: SettingsStore) : this(
+        loadFn = { settings.peers() },
+        saveFn = { settings.savePeersBlocking(it) },
+        allowLoopback = false,
+    )
+
+    private val lock = Any()
     private var cache: List<Peer>? = null
 
-    private fun load(): List<Peer> {
+    private fun loadLocked(): List<Peer> {
         cache?.let { return it }
-        val loaded = settings.peers()
+        val loaded = runCatching { loadFn() }.getOrDefault(emptyList())
         cache = loaded
         return loaded
     }
 
-    fun all(): List<Peer> = load().filter { it.nodeId.isNotBlank() }
+    private fun commitLocked(next: List<Peer>) {
+        cache = next
+        runCatching { saveFn(next) }
+            .onFailure { Log.w("PeerRegistry", "save peers failed", it) }
+    }
 
-    fun find(nodeId: String): Peer? = load().firstOrNull { it.nodeId == nodeId }
+    fun all(): List<Peer> = synchronized(lock) {
+        loadLocked().filter { it.nodeId.isNotBlank() }
+    }
 
-    fun findByEmail(email: String): Peer? =
-        load().firstOrNull { it.email.equals(email, ignoreCase = true) }
+    fun find(nodeId: String): Peer? = synchronized(lock) {
+        loadLocked().firstOrNull { it.nodeId == nodeId }
+    }
 
     suspend fun upsert(peer: Peer) = withContext(Dispatchers.IO) {
         upsertBlocking(peer)
@@ -44,75 +56,162 @@ class PeerRegistry(
 
     fun upsertBlocking(peer: Peer) {
         if (peer.nodeId.isBlank()) return
-        val current = load()
-        // 同 nodeId 覆盖；同邮箱但换设备（nodeId 变了）也覆盖 —— 一个邮箱一个人
-        val next = current.filterNot {
-            it.nodeId == peer.nodeId || (peer.email.isNotBlank() && it.email.equals(peer.email, true))
-        } + peer
-        commit(next)
+        synchronized(lock) {
+            val current = loadLocked()
+            val next = current.filterNot { it.nodeId == peer.nodeId } + peer
+            commitLocked(next)
+        }
+    }
+
+    private fun isLoopback(addr: String): Boolean {
+        val host = addr.substringBefore(':')
+        return host.startsWith("127.") || host == "::1" || host.equals("localhost", ignoreCase = true)
     }
 
     /**
-     * 记录「刚在对端 X 的地址上看到它」。
-     *
-     * 非挂起：调用方是 HTTP 处理器（同步上下文），每次请求都要更新，
-     * 而且丢一次地址刷新最多是下次扫描重建一次名册，不值得为它引入协程边界。
+     * 更新已有节点的当前已知地址（用于收到对端请求时的被动地址刷新）。
      */
     fun touch(nodeId: String, address: String) {
         if (nodeId.isBlank() || address.isBlank()) return
-        // 回环地址一定不是对端的真实局域网位置：只有 adb forward / 本机自连才会
-        // 出现 127.0.0.1。写进名册会让之后所有同步都往自己身上打，
-        // 而正确地址就这么被覆盖掉了 —— 表现为「能加入、之后就再也同步不动」。
-        if (address.startsWith("127.") || address.startsWith("::1")) return
-        val current = load()
-        val existing = current.firstOrNull { it.nodeId == nodeId } ?: return
-        if (existing.address == address &&
-            System.currentTimeMillis() - existing.lastSeenAt < 60_000L
-        ) {
-            return // 一分钟内同地址不重写磁盘，扫描/轮询会反复打进来
+        if (!allowLoopback && isLoopback(address)) return
+        synchronized(lock) {
+            val current = loadLocked()
+            val existing = current.firstOrNull { it.nodeId == nodeId } ?: return
+            val now = System.currentTimeMillis()
+            if (existing.address == address && now - existing.lastSeenAt < 60_000L) return
+            commitLocked(
+                current.map {
+                    if (it.nodeId == nodeId) it.copy(address = address, lastSeenAt = now) else it
+                },
+            )
         }
-        commit(
-            current.map {
-                if (it.nodeId == nodeId) it.copy(address = address, lastSeenAt = System.currentTimeMillis())
-                else it
-            },
-        )
     }
 
-    /** 合并一批从对端名册拿到的节点。本地信息优先（地址更准），只补缺的 */
-    suspend fun mergeRemote(incoming: List<Peer>) = withContext(Dispatchers.IO) {
-        if (incoming.isEmpty()) return@withContext
-        val current = load().toMutableList()
-        var changed = false
-        incoming.forEach { remote ->
-            if (remote.nodeId.isBlank()) return@forEach
-            val idx = current.indexOfFirst {
-                it.nodeId == remote.nodeId ||
-                    (remote.email.isNotBlank() && it.email.equals(remote.email, true))
-            }
-            if (idx < 0) {
-                current += remote.copy(synced = false)
-                changed = true
-            } else {
-                val local = current[idx]
-                // 公钥以本地为准：换公钥＝换了身份，不该被对端悄悄覆盖
-                val merged = local.copy(
-                    name = local.name.ifBlank { remote.name },
-                    email = local.email.ifBlank { remote.email },
-                    address = local.address.ifBlank { remote.address },
-                    publicKey = local.publicKey.ifBlank { remote.publicKey },
+    /**
+     * 局域网重新扫描发现对端新 IP 后强制刷新地址。
+     */
+    fun updateAddress(nodeId: String, address: String) {
+        if (nodeId.isBlank() || address.isBlank()) return
+        if (!allowLoopback && isLoopback(address)) return
+        synchronized(lock) {
+            val current = loadLocked()
+            val existing = current.firstOrNull { it.nodeId == nodeId } ?: return
+            val now = System.currentTimeMillis()
+            if (existing.address == address && now - existing.lastSeenAt < 5_000L) return
+            commitLocked(
+                current.map {
+                    if (it.nodeId == nodeId) it.copy(address = address, lastSeenAt = now) else it
+                },
+            )
+        }
+    }
+
+    /**
+     * 当 `Kn2` 鉴权通过时调用：即使该节点此前未与本机直连过（例如 3 台设备中 B 和 C），
+     * 只要它持有同一家庭密钥 `secret`，就会被自动登记/刷新进本机名册。
+     *
+     * 端口优先使用对端通过 `X-Kn-Port` 自报的监听端口；否则保留名册里已记录的对端端口，
+     * 绝不用本机端口覆盖对端自定义端口。
+     */
+    fun touchOrAdd(
+        nodeId: String,
+        name: String,
+        remoteIp: String,
+        advertisedPort: Int?,
+        fallbackPort: Int,
+    ): Boolean {
+        if (nodeId.isBlank()) return false
+        val loopback = isLoopback(remoteIp)
+        val usableIp = remoteIp.isNotBlank() && remoteIp != "0.0.0.0" && (allowLoopback || !loopback)
+        synchronized(lock) {
+            val current = loadLocked()
+            val existing = current.firstOrNull { it.nodeId == nodeId }
+            val now = System.currentTimeMillis()
+            val existingPort = existing?.address
+                ?.substringAfter(':', "")
+                ?.toIntOrNull()
+                ?.takeIf { it in 1..65535 }
+            val port = advertisedPort?.takeIf { it in 1..65535 }
+                ?: existingPort
+                ?: fallbackPort.takeIf { it in 1..65535 }
+            val newAddr = if (usableIp && port != null) "$remoteIp:$port" else existing?.address.orEmpty()
+
+            if (existing == null) {
+                val created = Peer(
+                    nodeId = nodeId,
+                    name = name,
+                    address = newAddr,
+                    lastSeenAt = now,
+                    synced = false,
                 )
-                if (merged != local) {
-                    current[idx] = merged
+                commitLocked(current + created)
+                return true
+            }
+
+            val nextName = existing.name.ifBlank { name }
+            val sameAddr = existing.address == newAddr
+            if (sameAddr && existing.name == nextName && now - existing.lastSeenAt < 60_000L) {
+                return false
+            }
+            commitLocked(
+                current.map {
+                    if (it.nodeId == nodeId) {
+                        it.copy(
+                            name = nextName,
+                            address = newAddr.ifBlank { it.address },
+                            lastSeenAt = now,
+                        )
+                    } else {
+                        it
+                    }
+                },
+            )
+            return false
+        }
+    }
+
+    /** 合并一批从对端名册拿到的节点，显式过滤掉本机自身 `selfNodeId` */
+    suspend fun mergeRemote(incoming: List<Peer>, selfNodeId: String = "") = withContext(Dispatchers.IO) {
+        if (incoming.isEmpty()) return@withContext
+        synchronized(lock) {
+            val current = loadLocked().toMutableList()
+            var changed = false
+            incoming.forEach { remote ->
+                if (remote.nodeId.isBlank()) return@forEach
+                if (selfNodeId.isNotBlank() && remote.nodeId == selfNodeId) return@forEach
+                val idx = current.indexOfFirst { it.nodeId == remote.nodeId }
+                if (idx < 0) {
+                    current += remote.copy(synced = false)
                     changed = true
+                } else {
+                    val local = current[idx]
+                    val nextAddr = when {
+                        remote.address.isBlank() -> local.address
+                        !allowLoopback && isLoopback(remote.address) -> local.address
+                        local.address.isBlank() -> remote.address
+                        remote.lastSeenAt > local.lastSeenAt -> remote.address
+                        else -> local.address
+                    }
+                    val merged = local.copy(
+                        name = local.name.ifBlank { remote.name },
+                        email = local.email.ifBlank { remote.email },
+                        address = nextAddr,
+                        publicKey = local.publicKey.ifBlank { remote.publicKey },
+                    )
+                    if (merged != local) {
+                        current[idx] = merged
+                        changed = true
+                    }
                 }
             }
+            if (changed) commitLocked(current)
         }
-        if (changed) commit(current)
     }
 
     suspend fun remove(nodeId: String) = withContext(Dispatchers.IO) {
-        commit(load().filterNot { it.nodeId == nodeId })
+        synchronized(lock) {
+            commitLocked(loadLocked().filterNot { it.nodeId == nodeId })
+        }
     }
 
     suspend fun markSynced(nodeId: String, synced: Boolean) = withContext(Dispatchers.IO) {
@@ -120,55 +219,49 @@ class PeerRegistry(
     }
 
     fun markSyncedBlocking(nodeId: String, synced: Boolean) {
-        val current = load()
-        if (current.none { it.nodeId == nodeId && it.synced != synced }) return
-        commit(current.map { if (it.nodeId == nodeId) it.copy(synced = synced) else it })
+        synchronized(lock) {
+            val current = loadLocked()
+            if (current.none { it.nodeId == nodeId && it.synced != synced }) return
+            commitLocked(current.map { if (it.nodeId == nodeId) it.copy(synced = synced) else it })
+        }
     }
 
     suspend fun clear() = withContext(Dispatchers.IO) { clearBlocking() }
 
-    fun clearBlocking() = commit(emptyList())
-
-    private fun commit(next: List<Peer>) {
-        cache = next
-        runCatching { settings.savePeersBlocking(next) }
-            .onFailure { Log.w("PeerRegistry", "save peers failed", it) }
-    }
+    fun clearBlocking() = synchronized(lock) { commitLocked(emptyList()) }
 }
 
 /**
- * 请求鉴权。
+ * 请求鉴权（`Kn2` 基于家庭共享密钥 `secret` 的 HMAC-SHA256）：
+ *  1. 时间戳在 10 分钟窗口内；
+ *  2. `HMAC-SHA256(secret, "KN2\nMETHOD\nPATH\nNODEID\nTIMEMS\nNONCE")` 校验通过；
+ *  3. nonce 未在窗口内重放。
  *
- * 三件事，任何一件不过就拒绝：
- *  1. **签名有效** —— 用对端公钥验 `SHA256withRSA`，证明「我是持有这把私钥的节点」；
- *  2. **成员资格** —— 公钥必须在本机名册里。只验签不够：任何人能现生成一对密钥自己签，
- *     那只能证明「我是我」，不能证明「我是这个家的」；
- *  3. **新鲜度** —— 时间戳在 5 分钟窗口内且 nonce 没用过，挡住重放。
- *
- * `Authorization` 用自定义 scheme `Kn1`：git 客户端会把未知 scheme 原样转发，
- * 不会像 Basic 那样被实现强制做 base64，也不像 Bearer 那样容易被中间件改写。
+ * 只要持有同一份家庭密钥 `secret`，三台以上设备中此前未直连过的成员也能直接互通，不再被旧白名单误拒为 403。
  */
 internal class MeshGuard(
     private val peers: PeerRegistry,
+    private val groupProvider: () -> MeshGroup?,
     /** @return false 表示这个 nonce 已经用过（重放） */
     private val claimNonce: (String, Long) -> Boolean,
+    private val allowLoopback: Boolean = false,
 ) {
-    /**
-     * @return 验签通过的 [Peer]，失败返回 null。
-     *   这里**不写响应**：git 端点的错误格式和 JSON 端点不同，交给调用方决定。
-     */
-    fun authorize(call: HttpCall): Peer? {
-        // 每一处拒绝都要有原因，而且必须落进诊断日志：
-        // 「对端说同步失败、我这边什么都没收到」时，唯一能区分
-        // 「没连上」「签名不对」「不在名册」「时钟差太多」「重放」的证据就在这里。
-        // 这几种失败在 HTTP 上都只是 403，光看状态码完全分不清。
+    data class AuthPeer(
+        val nodeId: String,
+        val name: String,
+        val remote: String,
+        val port: Int?,
+        val newlyRegistered: Boolean,
+    )
+
+    fun authorize(call: HttpCall): AuthPeer? {
         val header = call.header("Authorization") ?: run {
             DiagLog.w(TAG, "拒绝 ${call.method} ${call.path} from ${call.remote}: 没有 Authorization 头")
             return null
         }
         val parts = header.trim().split(' ')
-        if (parts.size != 5 || parts[0] != "Kn1") {
-            DiagLog.w(TAG, "拒绝 ${call.method} ${call.path} from ${call.remote}: 头格式不是 Kn1")
+        if (parts.size != 5 || parts[0] != "Kn2") {
+            DiagLog.w(TAG, "拒绝 ${call.method} ${call.path} from ${call.remote}: 头格式不是 Kn2")
             return null
         }
         val nodeId = parts[1]
@@ -177,95 +270,63 @@ internal class MeshGuard(
             return null
         }
         val nonce = parts[3]
-        val sig = parts[4]
+        val macHex = parts[4]
+
+        val group = groupProvider()
+        if (group == null || !group.isConfigured) {
+            DiagLog.w(TAG, "拒绝 ${call.method} ${call.path} from ${call.remote}: 本机尚未加入家庭组")
+            return null
+        }
 
         val now = System.currentTimeMillis()
         if (kotlin.math.abs(now - timeMs) > MeshCrypto.MAX_SKEW_MS) {
-            // 两台设备时钟差超过 5 分钟就必然连不上，而两台手机很少有人校时
             DiagLog.w(
                 TAG,
                 "拒绝 ${call.method} ${call.path}: 时钟偏差 ${(now - timeMs) / 1000}s 超过 ${MeshCrypto.MAX_SKEW_MS / 1000}s " +
-                    "（node=${nodeId.take(24)} 对端时间=$timeMs）",
+                    "（node=${nodeId.take(24)}）",
             )
             return null
         }
 
-        val peer = peers.find(nodeId) ?: run {
+        if (!MeshCrypto.verifyV2(group.secret, call.method, call.path, nodeId, timeMs, nonce, macHex)) {
             DiagLog.w(
                 TAG,
-                "拒绝 ${call.method} ${call.path} from ${call.remote}: 名册里没有 node=${nodeId.take(24)}",
-            )
-            return null
-        }
-        if (peer.publicKey.isBlank()) {
-            DiagLog.w(TAG, "拒绝 ${call.method} ${call.path}: 名册项 ${nodeId.take(24)} 公钥为空")
-            return null
-        }
-
-        // git 的三个端点共用作用域 "git"：JGit 一次 fetch 会自己连发 info/refs 和
-        // upload-pack 两个请求，客户端代码拿不到后者的具体路径，无法逐条签名。
-        val isGit = call.path.startsWith("/node.git")
-        val scope = if (isGit) "git" else call.path
-        if (!MeshCrypto.verify(peer.publicKey, scope, timeMs, nonce, sig)) {
-            DiagLog.w(
-                TAG,
-                "拒绝 ${call.method} ${call.path} from ${call.remote}: 验签失败 " +
-                    "(peer=${peer.name.ifBlank { nodeId.take(12) }} scope=$scope)",
+                "拒绝 ${call.method} ${call.path} from ${call.remote}: Kn2 密钥校验失败 (node=${nodeId.take(24)})",
             )
             return null
         }
 
-        // **nonce 的复用粒度是「同一种请求」，不是「整个会话」**。
-        //
-        // 一开始做成 nonce 全局一次性，结果 git 客户端必然挂：一次 clone 会发
-        // `GET info/refs` 和 `POST git-upload-pack` 两个请求，而 JGit 的
-        // `setAdditionalHeaders` 是 per-Transport 的静态 map —— 两个请求带的是
-        // **同一个 Authorization、同一个 nonce**，于是第二个必定被重放检测拒掉，
-        // 表现是 `ls-remote` 能过、`clone` 403。这不是客户端能修的。
-        //
-        // 折中方案：允许同一 nonce 在同一 (方法, 路径类别) 上重复。这样挡住的正是
-        // 真正有意义的攻击 —— 拿抓到的包去**换一个端点和一种操作**；而重复发同一
-        // 请求最多只会让服务端再算一遍同一个 pack / 再应用一次同一批提交，
-        // 内容是签名之外的，攻击者无法借它替换载荷。
-        val pathClass = when {
-            !isGit -> call.path
-            call.path.endsWith("/info/refs") -> "git-info-refs"
-            call.path.endsWith("/git-upload-pack") -> "git-upload-pack"
-            call.path.endsWith("/git-receive-pack") -> "git-receive-pack"
-            else -> "git-other"
-        }
-        if (!claimNonce("$nonce|${call.method}|$pathClass", now)) {
+        if (!claimNonce(nonce, now)) {
             DiagLog.w(TAG, "拒绝 ${call.method} ${call.path}: nonce 重放")
             return null
         }
 
-        return peer
+        val advertisedPort = call.header(MeshAuth.HEADER_PORT)?.trim()?.toIntOrNull()?.takeIf { it in 1..65535 }
+        val rawName = call.header(MeshAuth.HEADER_NAME).orEmpty()
+        val peerName = runCatching { URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+        val newlyRegistered = peers.touchOrAdd(
+            nodeId = nodeId,
+            name = peerName,
+            remoteIp = call.remote,
+            advertisedPort = advertisedPort,
+            fallbackPort = call.localPort,
+        )
+        return AuthPeer(
+            nodeId = nodeId,
+            name = peerName,
+            remote = call.remote,
+            port = advertisedPort,
+            newlyRegistered = newlyRegistered,
+        )
     }
 
-    companion object {
-        private const val TAG = "MeshGuard"
-    }
-
-    fun noteSeen(peer: Peer, remote: String, port: Int) {
-        if (remote.isBlank() || remote == "0.0.0.0") return
-        // 回环来源不能写进名册（坑 30）：写进去之后所有同步都往自己身上打。
-        // 这里以前只靠调用方传的 remote 兜，但 adb forward / 本机自连时
-        // remote 就是 127.0.0.1，会把对端真实地址覆盖掉 —— 必须在源头拦
-        if (remote.startsWith("127.") || remote == "::1") return
-        val previous = peers.find(peer.nodeId)?.address
-        peers.touch(peer.nodeId, "$remote:$port")
-        if (previous != "$remote:$port") {
-            DiagLog.i(TAG, "对端 ${peer.name.ifBlank { peer.nodeId.take(12) }} 地址 $previous → $remote:$port")
-        }
-    }
-
-    fun addPeer(req: JoinRequest, remote: String, port: Int) {
-        // 回环来源（adb forward / 本机自连）拿不到对端真实位置，宁可留空，
-        // 让后续扫描或对端主动连入时再补，也不要把 127.0.0.1 写进名册
-        val usableRemote = !remote.isBlank() && remote != "0.0.0.0" && !remote.startsWith("127.")
+    fun addPeer(req: JoinRequest, remote: String, fallbackPort: Int) {
+        val isLoop = remote.startsWith("127.") || remote == "::1"
+        val usableRemote = remote.isNotBlank() && remote != "0.0.0.0" && (allowLoopback || !isLoop)
+        val peerPort = req.port.takeIf { it in 1..65535 } ?: fallbackPort
         DiagLog.i(
             TAG,
-            "新增名册项 node=${req.nodeId.take(24)} name=${req.name} remote=$remote port=${req.port}" +
+            "新增名册项 node=${req.nodeId.take(24)} name=${req.name} remote=$remote port=$peerPort" +
                 (if (usableRemote) "" else "（回环来源，地址留空）"),
         )
         peers.upsertBlocking(
@@ -274,13 +335,13 @@ internal class MeshGuard(
                 name = req.name.ifBlank { req.email },
                 email = req.email,
                 publicKey = req.publicKey,
-                address = if (usableRemote) "$remote:${req.port}" else "",
+                address = if (usableRemote) "$remote:$peerPort" else "",
                 lastSeenAt = System.currentTimeMillis(),
             ),
         )
-        // req.port 是对端自报的；局域网里通常就是统一端口，但对方改过设置时要听它的
-        if (usableRemote && req.port in 1..65535 && req.port != port) {
-            peers.touch(req.nodeId, "$remote:${req.port}")
-        }
+    }
+
+    companion object {
+        private const val TAG = "MeshGuard"
     }
 }

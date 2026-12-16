@@ -144,7 +144,7 @@
     <string name="settings_language_en">English</string>
 
     <string name="settings_section_sync">家庭组同步</string>
-    <string name="settings_sync_intro">同一个 WiFi 下每台设备都是对等节点：各自保存完整副本，彼此直连同步。没有主机，也就没有单点故障。底层是真的 git 仓库——一道菜一个文件——每台设备用自己的 SSH 密钥给请求签名。</string>
+    <string name="settings_sync_intro">同一个 WiFi 下每台设备都是对等节点：各自保存完整副本，通过 HTTP/JSON 增量协议与家庭密钥鉴权直连同步。没有主机，也就没有单点故障。</string>
     <string name="settings_host_running">本机是节点（监听中）</string>
     <string name="settings_host_stopped">本机是节点（未监听）</string>
     <string name="settings_host_addresses">其他设备可以连到：</string>
@@ -162,6 +162,8 @@
     <string name="settings_push_after_edit">改完立即推送</string>
     <string name="settings_auto_sync">每 5 分钟自动同步</string>
     <string name="settings_auto_sync_desc">家人修改后也会跟着同步</string>
+    <string name="settings_keep_online">后台保持节点在线</string>
+    <string name="settings_keep_online_sub">挂起低优先级常驻通知，息屏后家人也能连入同步</string>
 
     <string name="settings_section_identity">我的身份</string>
     <string name="settings_ssh_fingerprint">SSH 公钥指纹</string>
@@ -225,7 +227,7 @@
     <string name="settings_theme_choice">%1$s</string>
 
     <!-- ==================== 同步结果 / 错误 ==================== -->
-    <string name="sync_part_pulled">拉取 %1$d 个提交</string>
+    <string name="sync_part_pulled">拉取 %1$d 条更新</string>
     <string name="sync_part_conflicts">合并 %1$d 条冲突（保留较新）</string>
     <string name="conflict_title">合并结果</string>
     <string name="conflict_intro_lost">两台设备改了同样的字段，已保留较新的那份，另一份存为备份。</string>
@@ -237,7 +239,7 @@
     <string name="conflict_kind_menu">菜单</string>
     <string name="conflict_backup_hint">备份就在本机 files/store/conflicts/ 目录里。</string>
     <string name="conflict_ok">知道了</string>
-    <string name="sync_part_pushed">已推送本地改动</string>
+    <string name="sync_part_pushed">推送 %1$d 条更新</string>
     <string name="sync_part_up_to_date">已是最新</string>
     <string name="sync_part_adopted_empty">已加入「%1$s」（还没有菜谱）</string>
     <string name="sync_err_fetch">拉取失败：%1$s</string>
@@ -251,7 +253,11 @@
     <string name="sync_err_missing_fields">缺少 email 或公钥</string>
     <string name="sync_err_port">端口 %1$s 被占用或被系统拒绝：%2$s</string>
     <string name="sync_err_unexpected">节点启动失败：%1$s</string>
-    <string name="sync_err_repo">本地 git 仓库准备失败：%1$s</string>
+    <string name="sync_err_repo">本地同步存储准备失败：%1$s</string>
+    <string name="sync_err_auth">鉴权被拒（%1$s）—— 请确认在同一家庭组且设备时间准确</string>
+    <string name="sync_service_channel">家庭组同步</string>
+    <string name="sync_service_title">厨房笔记同步在线</string>
+    <string name="sync_service_text">正在局域网等待家人设备连接同步</string>
 
     <!-- ==================== AI 错误 ==================== -->
     <string name="ai_err_missing_key">还没填 API Key，去「设置 → AI 服务」里填一个</string>
@@ -377,6 +383,7 @@
     <string name="detail_history_empty">还没做过。排进菜单之后，做过的日子会记在这里。</string>
     <string name="menu_date_today">今天</string>
     <string name="sync_node_starting">正在启动本机节点…</string>
+    <string name="sync_node_restarted">节点服务已重启</string>
     <string name="sync_node_failed">节点启动失败</string>
     <string name="sync_group_created">家庭组已创建——把加入码告诉家人</string>
     <string name="sync_group_renamed">家庭组已改名</string>

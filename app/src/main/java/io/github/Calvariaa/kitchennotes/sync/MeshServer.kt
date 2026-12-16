@@ -2,61 +2,80 @@ package io.github.Calvariaa.kitchennotes.sync
 
 import android.content.Context
 import android.util.Log
-import io.github.Calvariaa.kitchennotes.diag.DiagLog
 import io.github.Calvariaa.kitchennotes.data.MeshGroup
-import io.github.Calvariaa.kitchennotes.data.Paths
 import io.github.Calvariaa.kitchennotes.data.SettingsStore
 import io.github.Calvariaa.kitchennotes.data.UserIdentity
+import io.github.Calvariaa.kitchennotes.diag.DiagLog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.net.URLDecoder
 
 /**
- * 一个对等节点的服务端。
+ * Route B 对等节点 HTTP 服务端。
  *
- * **和旧的主机模式最大的区别**：这里没有「主机」。每台设备都跑同一个服务，
- * 都监听同一个端口，都对外提供 `node.git` 和自己的名册。谁在线谁就能被同步，
- * 没有任何一台设备是「必须有」的。
- *
- * 端点：
- *  - `GET  /node.git/info/refs?service=…`    git 广告（需签名）
- *  - `POST /node.git/git-upload-pack`        fetch 数据（需签名）
- *  - `POST /node.git/git-receive-pack`       push 数据（需签名）
- *  - `GET  /mesh/info`                       我是谁 + 我认识谁（需签名）
- *  - `POST /mesh/join`                       请求加入，交出加入码（无需签名，见下）
- *
- * 为什么 `/mesh/join` 不验签：来者还没入组，我们手上没有他的公钥，没法验签。
- * 它自带 `inviteCode`（由家庭密钥派生）作为准入凭证，并在同一请求里交上自己的公钥；
- * 验完码就登记进名册，之后所有请求都走签名。
+ * 暴露端点：
+ *  - `GET  /mesh/hello`          公开局域网探针（返回 nodeId / 组名 / groupTag / port）
+ *  - `POST /mesh/join`           凭加入码交换密封家庭密钥（无需 Kn2 签名）
+ *  - `GET  /mesh/info`           节点信息 + 已知成员名册（需 Kn2 鉴权）
+ *  - `GET  /sync/manifest`       本地记录清单与哈希（需 Kn2 鉴权）
+ *  - `POST /sync/records/fetch`  按 id 批量拉取菜谱/菜单 JSON（需 Kn2 鉴权）
+ *  - `POST /sync/records/push`   接收对端记录并做字段级三方合并（需 Kn2 鉴权）
+ *  - `GET  /sync/image?path=...` 下载图片字节（需 Kn2 鉴权）
+ *  - `POST /sync/image?path=...` 上传图片字节（需 Kn2 鉴权）
  */
 class MeshServer(
-    private val ctx: Context,
-    private val settings: SettingsStore,
-    private val meshRepo: MeshRepo,
+    private val syncStore: SyncStore,
     private val peers: PeerRegistry,
+    private val portProvider: () -> Int,
+    private val deviceNameProvider: () -> String,
+    private val appVersionProvider: () -> String,
+    private val allowLoopback: Boolean = false,
 ) {
+    constructor(
+        ctx: Context,
+        settings: SettingsStore,
+        syncStore: SyncStore,
+        peers: PeerRegistry,
+    ) : this(
+        syncStore = syncStore,
+        peers = peers,
+        portProvider = { settings.get().serverPort },
+        deviceNameProvider = {
+            runCatching { android.os.Build.MODEL.takeIf { it.isNotBlank() } }.getOrDefault("Android")
+                ?: "Android"
+        },
+        appVersionProvider = {
+            runCatching {
+                ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: ""
+            }.getOrDefault("")
+        },
+        allowLoopback = false,
+    )
+
     private var server: MiniHttpServer? = null
 
     @Volatile
     var running: Boolean = false
         private set
 
+    val listeningPort: Int
+        get() = server?.actualPort ?: 0
+
     @Volatile
     var lastError: SyncError? = null
         private set
 
-    /** 对端 push 完成、工作区已合并后回调，让 UI 立刻反映家人改动 */
+    /** 对端推入新记录/触发合并后回调（刷新 UI + 展示同字段冲突弹窗） */
     @Volatile
-    /**
-     * 工作区被对端 push 回灌后回调，参数是这次回灌的冲突清单。
-     *
-     * 之所以不只是「通知刷新一下」：回灌过程同样会做字段级仲裁，
-     * **同样可能盖掉本机刚写下的改动**。那条路径发生在后台 daemon 线程里，
-     * 不把清单送到 UI，用户就永远不知道自己的修改被对端的旧值换掉了。
-     */
     var onPeerChange: ((ConflictReport) -> Unit)? = null
+
+    /** 新成员加入或未知同组对端首次认证连入时回调（刷新成员列表） */
+    @Volatile
+    var onPeersUpdated: (() -> Unit)? = null
 
     @Volatile
     private var identity: UserIdentity? = null
@@ -67,25 +86,24 @@ class MeshServer(
     @Volatile
     private var groupNameOverride: String? = null
 
-    /**
-     * 重放防护：5 分钟窗口内见过的 nonce。
-     *
-     * 过期即淘汰，且有容量上限 —— 节点会被在线设备持续调用，
-     * 无界集合就是内存泄漏。清理在每次写入时顺带做（Windows 上没有
-     * ScheduledExecutor 的廉价替代，而这里本来就有稳定的调用频率）。
-     */
     private val seenNonces = LinkedHashMap<String, Long>(256, 0.75f, true)
 
-    fun deviceName(): String =
-        runCatching { android.os.Build.MODEL.takeIf { it.isNotBlank() } }.getOrDefault("Android") ?: "Android"
+    fun deviceName(): String = deviceNameProvider()
 
     fun localAddresses(): List<String> = runCatching {
         NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .flatMap { nif -> nif.inetAddresses.toList() }
-            .filterIsInstance<Inet4Address>()
-            .filterNot { it.isLoopbackAddress }
-            .mapNotNull { it.hostAddress }
+            .filter { it.isUp && !it.isLoopback && !isIgnoredInterface(it.name) }
+            .flatMap { nif ->
+                nif.inetAddresses.toList()
+                    .filterIsInstance<Inet4Address>()
+                    .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress }
+                    .mapNotNull { addr -> addr.hostAddress?.let { Triple(nif.name.orEmpty(), addr, it) } }
+            }
+            .sortedWith(
+                compareByDescending<Triple<String, Inet4Address, String>> { isPreferredLanName(it.first) }
+                    .thenByDescending { it.second.isSiteLocalAddress },
+            )
+            .map { it.third }
             .distinct()
     }.getOrDefault(emptyList())
 
@@ -93,16 +111,21 @@ class MeshServer(
         groupNameOverride = name.trim().takeIf { it.isNotBlank() }
     }
 
-    /** 家庭组变更（创建/加入/改名）后必须重载，否则端点还在用旧 secret 校验 */
     fun updateGroup(group: MeshGroup?) {
         this.group = group
+        groupNameOverride = group?.name?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    fun updateIdentity(identity: UserIdentity) {
+        this.identity = identity
     }
 
     private fun claimNonce(nonce: String, now: Long): Boolean = synchronized(seenNonces) {
         val cutoff = now - MeshCrypto.MAX_SKEW_MS
         val it = seenNonces.entries.iterator()
         while (it.hasNext()) {
-            if (it.next().value < cutoff) it.remove() else break
+            val entry = it.next()
+            if (entry.value < cutoff || seenNonces.size > MAX_NONCES) it.remove() else break
         }
         if (seenNonces.containsKey(nonce)) return false
         seenNonces[nonce] = now
@@ -112,133 +135,233 @@ class MeshServer(
     suspend fun start(identity: UserIdentity, group: MeshGroup) = withContext(Dispatchers.IO) {
         this@MeshServer.identity = identity
         this@MeshServer.group = group
-        // 镜像前先回灌时会用它署名合并提交（见 MeshRepo.pushWorkspaceToBare）
-        meshRepo.identitySnapshot = identity
+        this@MeshServer.groupNameOverride = group.name.trim().takeIf { it.isNotBlank() }
         if (running) return@withContext
 
-        val port = settings.get().serverPort
-        // 裸仓库准备和端口监听分开 try：两者失败的原因完全不同，
-        // 混在一个 catch 里会把「JGit 建仓库炸了」报成「端口被占用」，
-        // 用户照着提示去改端口，永远也修不好。
-        // 持 GitLock 后再动仓库：本方法可能在任意时刻被调用（建组/加入/开机），
-        // 而此刻 postReceive 回灌或定时同步可能正握着仓库（坑 38）。
-        val repoError = runCatching {
-            GitLock.mutex.withLock { meshRepo.ensureBare(identity) }
-        }.exceptionOrNull()
-        if (repoError != null) {
-            Log.w(TAG, "prepare bare repo failed", repoError)
-            DiagLog.e(TAG, "节点服务启动失败：裸仓库准备失败", repoError)
-            lastError = SyncError(
-                SyncError.Kind.REPO_UNAVAILABLE,
-                "${repoError.javaClass.simpleName}: ${repoError.message ?: ""}",
-            )
-            running = false
-            return@withContext
-        }
+        val port = portProvider()
         try {
             val http = MiniHttpServer(port)
-            val guard = MeshGuard(peers, ::claimNonce)
+            val guard = MeshGuard(
+                peers = peers,
+                groupProvider = { this@MeshServer.group },
+                claimNonce = ::claimNonce,
+                allowLoopback = allowLoopback,
+            )
 
-            val gitHandler = MiniGitHandler(meshRepo, this@MeshServer)
-            gitHandler.currentIdentity = identity
-            gitHandler.onWorkspacePulled = { report -> onPeerChange?.invoke(report) }
-
-            http.route("/node.git") { call ->
-                val peer = guard.authorize(call)
-                if (peer == null) {
-                    runCatching { call.respondText(403, "forbidden") }
-                    return@route
+            http.route("/mesh/hello") { call ->
+                val g = this@MeshServer.group
+                val tag = g?.takeIf { it.isConfigured }?.let { MeshCrypto.groupTag(it.secret) }.orEmpty()
+                val actual = http.actualPort
+                val body = buildString {
+                    append("""{"app":"kitchen-notes","version":3""")
+                    append(""","nodeId":""").append(jsonStr(MeshCrypto.nodeId(this@MeshServer.identity?.sshPublicKey.orEmpty())))
+                    append(""","name":""").append(jsonStr(deviceName()))
+                    append(""","groupName":""").append(jsonStr(groupNameOverride ?: g?.name ?: ""))
+                    append(""","hasGroup":""").append(g?.isConfigured == true)
+                    append(""","groupTag":""").append(jsonStr(tag))
+                    append(""","port":""").append(actual)
+                    append("}")
                 }
-                guard.noteSeen(peer, call.remote, port)
-                try {
-                    gitHandler.handle(call)
-                } catch (t: Throwable) {
-                    Log.w(TAG, "git request failed", t)
-                    runCatching { call.respondText(500, "git failed") }
-                }
-            }
-
-            http.route("/mesh/info") { call ->
-                val peer = guard.authorize(call)
-                if (peer == null) {
-                    runCatching { call.respondText(403, "forbidden") }
-                    return@route
-                }
-                // 对端主动问候 → 顺手记住它的地址。双向发现靠的就是这一句
-                guard.noteSeen(peer, call.remote, port)
-                val me = identity
-                val g = group
-                if (me == null || g == null) {
-                    runCatching { call.respondText(503, "not ready") }
-                    return@route
-                }
-                val body = MeshWire.infoBody(
-                    identity = me,
-                    nodeId = MeshCrypto.nodeId(me.sshPublicKey),
-                    group = g,
-                    port = port,
-                    peers = peers.all(),
-                    recipeCount = countRecipes(),
-                    appVersion = appVersion(),
-                )
                 runCatching { call.respondJson(200, body) }
             }
 
-    // 唯一无需签名的端点：凭加入码准入
             http.route("/mesh/join") { call ->
                 try {
-                    handleJoin(call, guard, port)
+                    handleJoin(call, guard, http.actualPort)
                 } catch (t: Throwable) {
                     Log.w(TAG, "join failed", t)
                     runCatching { call.respondJson(500, """{"error":"internal"}""") }
                 }
             }
 
-            /**
-             * 公开探针：给局域网扫描用。
-             *
-             * 扫描方这时还不知道对端公钥，没法验签 —— 但总得先知道「这个 IP 是不是
-             * 一台 kitchen-notes 节点」才能决定要不要继续。所以这个端点回最少的
-             * 可识别信息：是不是这个 App、组名、节点名。
-             *
-             * **刻意不返回**：`secret`、`groupTag`、成员列表、公钥。
-             * 否则同一个 WiFi 下任何人扫一遍就能拿到全家公钥去做社工。
-             * 组名和节点名本来就是家里人在同一张桌子上互相看得见的东西。
-             */
-            http.route("/mesh/hello") { call ->
-                val g = group
-                val body = buildString {
-                    append("""{"app":"kitchen-notes","version":2""")
-                    append(""","nodeId":""").append(jsonStr(MeshCrypto.nodeId(identity?.sshPublicKey.orEmpty())))
-                    append(""","name":""").append(jsonStr(deviceName()))
-                    append(""","groupName":""").append(jsonStr(groupNameOverride ?: g?.name ?: ""))
-                    append(""","hasGroup":""").append(g?.isConfigured == true)
-                    append(""","port":""").append(port)
-                    append("}")
+            http.route("/mesh/info") { call ->
+                val auth = guard.authorize(call)
+                if (auth == null) {
+                    runCatching { call.respondText(403, "forbidden") }
+                    return@route
                 }
+                if (auth.newlyRegistered) onPeersUpdated?.invoke()
+                val me = this@MeshServer.identity
+                val g = this@MeshServer.group
+                if (me == null || g == null) {
+                    runCatching { call.respondText(503, "not ready") }
+                    return@route
+                }
+                val recipeCount = syncStore.dishesDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.size ?: 0
+                val body = MeshWire.infoBody(
+                    identity = me,
+                    nodeId = MeshCrypto.nodeId(me.sshPublicKey),
+                    group = g,
+                    port = http.actualPort,
+                    peers = peers.all(),
+                    recipeCount = recipeCount,
+                    appVersion = appVersionProvider(),
+                )
                 runCatching { call.respondJson(200, body) }
+            }
+
+            http.route("/sync/manifest") { call ->
+                if (call.method != "GET") {
+                    runCatching { call.respondText(400, "GET required") }
+                    return@route
+                }
+                val auth = guard.authorize(call)
+                if (auth == null) {
+                    runCatching { call.respondText(403, "forbidden") }
+                    return@route
+                }
+                if (auth.newlyRegistered) onPeersUpdated?.invoke()
+                val me = this@MeshServer.identity
+                val selfId = me?.let { MeshCrypto.nodeId(it.sshPublicKey) }.orEmpty()
+                val manifest = runBlocking {
+                    SyncLock.mutex.withLock {
+                        syncStore.buildManifest(selfId, me?.name ?: deviceName(), http.actualPort)
+                    }
+                }
+                runCatching { call.respondJson(200, MeshWire.encodeManifest(manifest)) }
+            }
+
+            http.route("/sync/records/fetch") { call ->
+                if (call.method != "POST") {
+                    runCatching { call.respondText(400, "POST required") }
+                    return@route
+                }
+                val auth = guard.authorize(call)
+                if (auth == null) {
+                    runCatching { call.respondText(403, "forbidden") }
+                    return@route
+                }
+                if (auth.newlyRegistered) onPeersUpdated?.invoke()
+                val req = MeshWire.decodeFetchRequest(call.bodyText())
+                if (req == null) {
+                    runCatching { call.respondText(400, "bad fetch request") }
+                    return@route
+                }
+                val payload = runBlocking {
+                    SyncLock.mutex.withLock {
+                        val dishes = LinkedHashMap<String, String>()
+                        req.dishes.forEach { id ->
+                            syncStore.readRecord(ConflictEntry.Kind.DISH, id)?.let { dishes[id] = it }
+                        }
+                        val menus = LinkedHashMap<String, String>()
+                        req.menus.forEach { id ->
+                            syncStore.readRecord(ConflictEntry.Kind.MENU, id)?.let { menus[id] = it }
+                        }
+                        RecordsPayload(dishes = dishes, menus = menus)
+                    }
+                }
+                runCatching { call.respondJson(200, MeshWire.encodeRecordsPayload(payload)) }
+            }
+
+            http.route("/sync/records/push") { call ->
+                if (call.method != "POST") {
+                    runCatching { call.respondText(400, "POST required") }
+                    return@route
+                }
+                val auth = guard.authorize(call)
+                if (auth == null) {
+                    runCatching { call.respondText(403, "forbidden") }
+                    return@route
+                }
+                if (auth.newlyRegistered) onPeersUpdated?.invoke()
+                val payload = MeshWire.decodeRecordsPayload(call.bodyText())
+                if (payload == null) {
+                    runCatching { call.respondText(400, "bad records payload") }
+                    return@route
+                }
+
+                var applied = 0
+                val mergedDishes = LinkedHashMap<String, String>()
+                val mergedMenus = LinkedHashMap<String, String>()
+                val conflicts = mutableListOf<ConflictEntry>()
+
+                runBlocking {
+                    SyncLock.mutex.withLock {
+                        payload.dishes.forEach { (id, raw) ->
+                            val res = syncStore.applyIncoming(ConflictEntry.Kind.DISH, id, raw)
+                            if (res.changed) applied++
+                            res.mergedBackJson?.let { mergedDishes[id] = it }
+                            res.conflict?.let { conflicts += it }
+                        }
+                        payload.menus.forEach { (id, raw) ->
+                            val res = syncStore.applyIncoming(ConflictEntry.Kind.MENU, id, raw)
+                            if (res.changed) applied++
+                            res.mergedBackJson?.let { mergedMenus[id] = it }
+                            res.conflict?.let { conflicts += it }
+                        }
+                    }
+                }
+
+                val resp = PushRecordsResponse(
+                    applied = applied,
+                    merged = RecordsPayload(dishes = mergedDishes, menus = mergedMenus),
+                )
+                runCatching { call.respondJson(200, MeshWire.encodePushResponse(resp)) }
+
+                val report = ConflictReport(entries = conflicts)
+                if (applied > 0 || report.needsAttention) {
+                    DiagLog.i(
+                        TAG,
+                        "收到 ${auth.name.ifBlank { auth.nodeId.take(12) }} push: " +
+                            "applied=$applied mergedBack=${mergedDishes.size + mergedMenus.size} " +
+                            "conflicts=${report.lostCount}",
+                    )
+                    onPeerChange?.invoke(report)
+                }
+            }
+
+            http.route("/sync/image") { call ->
+                val auth = guard.authorize(call)
+                if (auth == null) {
+                    runCatching { call.respondText(403, "forbidden") }
+                    return@route
+                }
+                if (auth.newlyRegistered) onPeersUpdated?.invoke()
+                val rawPath = call.query?.split('&')
+                    ?.firstOrNull { it.startsWith("path=") }
+                    ?.substringAfter('=')
+                    .orEmpty()
+                val relPath = runCatching { URLDecoder.decode(rawPath, "UTF-8") }.getOrDefault("")
+                if (!syncStore.isValidImagePath(relPath)) {
+                    runCatching { call.respondText(400, "invalid image path") }
+                    return@route
+                }
+                when (call.method) {
+                    "GET" -> {
+                        val bytes = syncStore.readImage(relPath)
+                        if (bytes == null) {
+                            runCatching { call.respondText(404, "not found") }
+                        } else {
+                            runCatching { call.respond(200, "application/octet-stream", bytes) }
+                        }
+                    }
+                    "POST" -> {
+                        if (call.body.isEmpty()) {
+                            runCatching { call.respondText(400, "empty image body") }
+                            return@route
+                        }
+                        val stored = syncStore.writeImage(relPath, call.body)
+                        runCatching { call.respondJson(200, """{"stored":$stored}""") }
+                    }
+                    else -> runCatching { call.respondText(400, "unsupported method") }
+                }
             }
 
             http.start()
             server = http
             running = true
             lastError = null
-            Log.i(TAG, "mesh node listening on $port")
-            // 「服务到底起来没有」是排查同步问题的第一个分叉：
-            // 没起来就轮不到别的设备连上我
+            val bound = http.actualPort
+            Log.i(TAG, "mesh node listening on $bound")
             DiagLog.i(
                 TAG,
-                "节点服务已启动 port=$port 地址=${addresses().joinToString(",").ifBlank { "<无网卡地址>" }} " +
+                "节点服务已启动 port=$bound 地址=${addresses().joinToString(",").ifBlank { "<无网卡地址>" }} " +
                     "group=${group.name}",
             )
         } catch (t: Throwable) {
-            // 端口占用最常见。绝不能让异常逃到 viewModelScope —— 那会整个进程崩掉（坑 15）
             Log.w(TAG, "start failed", t)
             DiagLog.e(TAG, "节点服务启动失败 port=$port hint=${bindHint(t)}", t)
             lastError = if (t is java.net.BindException) {
-                // BindException 在 Android 上 message 常常是 null（libcore 的
-                // IoBridge 只填 errno，不填文案），直接拼出来就是「端口 7411
-                // 被占用：」后面空一截，用户没法照做。所以按 errno 兜一句话。
                 SyncError(SyncError.Kind.PORT_UNAVAILABLE, "$port", bindHint(t))
             } else {
                 SyncError(
@@ -253,12 +376,11 @@ class MeshServer(
         }
     }
 
-    /**
-     * `BindException` 在 Android 上 `message` 经常是 null：libcore 的 `IoBridge.bind`
-     * 只把 errno 抛上来，不填文案。所以直接 `t.message` 拼出来的界面是
-     * 「端口 7411 被占用：」后面空空一截，用户没法照做。
-     * 这里按 errno 兜一句能直接行动的话。
-     */
+    suspend fun restart(identity: UserIdentity, group: MeshGroup) {
+        stop()
+        start(identity, group)
+    }
+
     private fun bindHint(t: Throwable): String {
         val msg = t.message.orEmpty()
         return when {
@@ -271,7 +393,7 @@ class MeshServer(
         }
     }
 
-    private fun handleJoin(call: HttpCall, guard: MeshGuard, port: Int) {
+    private fun handleJoin(call: HttpCall, guard: MeshGuard, actualPort: Int) {
         val req = MeshWire.decodeJoinRequest(call.bodyText())
         val g = group
         if (req == null || req.publicKey.isBlank() || req.nodeId.isBlank()) {
@@ -279,11 +401,9 @@ class MeshServer(
             return
         }
         if (g == null || !g.isConfigured) {
-            // 对方找错了节点：这台还没建家庭
             call.respondJson(409, """{"error":"noGroup"}""")
             return
         }
-        // 自报 nodeId 必须和公钥指纹一致，否则可以拿别人的 id 冒充
         if (MeshCrypto.nodeId(req.publicKey) != req.nodeId) {
             call.respondJson(400, """{"error":"badIdentity"}""")
             return
@@ -293,15 +413,14 @@ class MeshServer(
             return
         }
 
-        // 把 secret 用**加入者公钥**封好回给他。中间人截到这个响应也解不开，
-        // 而他自己没有 secret 能算加入码 —— 双向都不需要明文过网
         val sealed = MeshCrypto.encryptForPeer(req.publicKey, g.secret)
         if (sealed == null) {
             call.respondJson(400, """{"error":"badPublicKey"}""")
             return
         }
 
-        guard.addPeer(req, call.remote, port)
+        guard.addPeer(req, call.remote, actualPort)
+        onPeersUpdated?.invoke()
         val me = identity
         if (me == null) {
             call.respondJson(503, """{"error":"not ready"}""")
@@ -312,42 +431,46 @@ class MeshServer(
             MeshWire.joinResponseBody(
                 groupName = g.name,
                 sealedSecret = sealed,
-                // 必须把自己的公钥一起给他：它名册里不会有「我」，
-                // 而之后每次请求都要用我的公钥验签
                 self = me,
                 selfNodeId = MeshCrypto.nodeId(me.sshPublicKey),
-                port = port,
+                port = actualPort,
                 peers = peers.all(),
             ),
         )
         Log.i(TAG, "peer joined: ${req.nodeId} (${req.name})")
     }
 
-    private fun countRecipes(): Int = runCatching {
-        Paths.dishesDir(ctx).listFiles { f -> f.isFile && f.name.endsWith(".json") }?.size ?: 0
-    }.getOrDefault(0)
-
-    private fun appVersion(): String = runCatching {
-        ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName ?: ""
-    }.getOrDefault("")
-
     suspend fun stop() = withContext(Dispatchers.IO) {
-        DiagLog.i(TAG, "节点服务停止")
+        if (running || server != null) {
+            DiagLog.i(TAG, "节点服务停止")
+        }
         runCatching { server?.stop() }
         server = null
         running = false
     }
 
-    /** 当前对外地址列表（`ip:port`），UI 展示用 */
     fun addresses(): List<String> {
-        val port = settings.get().serverPort
+        val port = listeningPort.takeIf { it > 0 } ?: portProvider()
         return localAddresses().map { "$it:$port" }
+    }
+
+    private fun isPreferredLanName(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap") || n.startsWith("swlan")
+    }
+
+    private fun isIgnoredInterface(name: String?): Boolean {
+        val n = name?.lowercase() ?: return false
+        return IGNORED_IFACE_PREFIXES.any { n.startsWith(it) }
     }
 
     private companion object {
         const val TAG = "MeshServer"
+        const val MAX_NONCES = 2048
+        val IGNORED_IFACE_PREFIXES = listOf(
+            "rmnet", "ccmni", "tun", "tap", "ppp", "pdp", "dummy", "lo", "v4-", "r_rmnet", "clat",
+        )
 
-        /** 最小 JSON 转义：这里只拼自己产生的短字符串，不需要完整实现 */
         fun jsonStr(s: String): String = buildString {
             append('"')
             s.forEach { c ->

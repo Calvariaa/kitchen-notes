@@ -1,12 +1,13 @@
 package io.github.Calvariaa.kitchennotes.sync
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import io.github.Calvariaa.kitchennotes.data.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
 import java.net.InetSocketAddress
@@ -14,32 +15,20 @@ import java.net.NetworkInterface
 import java.net.Socket
 
 /**
- * 局域网节点发现。
- *
- * 用户要的是「点一下找到家人」，所以不能让人手输 IP。做法朴素但在家用 WiFi 上最稳：
- *  1. 列出本机所有网卡的 IPv4 + 掩码，推导 /24 网段（家用路由器基本都是 /24）；
- *  2. 网段内每地址做 TCP connect 探测（250ms 超时，并发 48）；
- *  3. 只对连通的地址再打 `/mesh/hello` 确认是不是我们的节点。
- *
- * **为什么不用 mDNS/NSD**：Android 的 NsdManager 在同一网络里经常被路由器多播隔离，
- * 且跨设备版本差异大（有的设备 mDNS 解析要 10s+）。TCP 扫描 254 个地址在本机 WiFi 上
- * 通常 2–4 秒出结果，体验更可控。
- *
- * 也不做 UDP 广播：会被部分路由器的 AP isolation 干掉，排查成本高。
- *
- * P2P 下这个函数比主机模式更重要：没有「中心」可以让你记住地址，
- * 每次换网络都得重新发现一遍。
+ * 局域网节点发现：
+ *  1. 优先通过 `ConnectivityManager` 拿到当前 WiFi/有线活跃网络所在的 `/24` 网段，
+ *     再补充物理局域网网卡，过滤掉蜂窝/VPN/虚拟网卡（如 `rmnet*`、`tun*`），避免被 `.take(512)` 挤掉；
+ *  2. 并发 TCP 探活后，并发打 `/mesh/hello` 识别节点和所属 `groupTag`。
  */
 class LanDiscovery(private val ctx: Context, private val settings: SettingsStore) {
 
     private val api by lazy { MeshApi(settings) }
 
-    /**
-     * @param selfNodeId 本机 nodeId。扫到的自己会被标记出来而不是隐藏 ——
-     *   用户看到「这台设备」比「列表里少了一台」更容易理解
-     */
-    suspend fun scan(selfNodeId: String = ""): List<DiscoveredNode> = coroutineScope {
-        val port = settings.get().serverPort
+    suspend fun scan(
+        selfNodeId: String = "",
+        portOverride: Int? = null,
+    ): List<DiscoveredNode> = coroutineScope {
+        val port = portOverride ?: settings.get().serverPort
         val subnets = localSubnets()
         if (subnets.isEmpty()) return@coroutineScope emptyList()
 
@@ -47,18 +36,20 @@ class LanDiscovery(private val ctx: Context, private val settings: SettingsStore
             (1..254).filter { it != ownSuffix }.map { "$prefix.$it" }
         }.distinct().take(512)
 
-        // 先 TCP 探活，再打 HTTP：直接对 254 个地址发 HTTP 会在
-        // 不存在的 IP 上耗满超时，TCP connect 拒绝要快一个数量级
         val alive = targets.chunked(48).flatMap { chunk ->
             chunk.map { ip -> async(Dispatchers.IO) { probe(ip, port) } }.awaitAll()
         }.filterNotNull()
 
-        alive.mapNotNull { address ->
-            withTimeoutOrNull(2500) { api.hello(address, port) }
-        }.distinctBy { it.nodeId.ifBlank { it.address } }
+        alive.chunked(16).flatMap { chunk ->
+            chunk.map { address ->
+                async(Dispatchers.IO) {
+                    withTimeoutOrNull(2500) { api.hello(address, port) }
+                }
+            }.awaitAll()
+        }.filterNotNull()
+            .distinctBy { it.nodeId.ifBlank { it.address } }
     }
 
-    /** 只探活，不确认身份 */
     private fun probe(ip: String, port: Int): String? = runCatching {
         Socket().use { socket ->
             socket.connect(InetSocketAddress(ip, port), 250)
@@ -66,23 +57,70 @@ class LanDiscovery(private val ctx: Context, private val settings: SettingsStore
         }
     }.getOrNull()
 
-    /**
-     * 本机所有网卡的 /24 网段前缀与自己的末位。
-     *
-     * 不用 `WifiManager.getConnectionInfo()`：Android 12 之后受隐私限制拿不到可靠网段，
-     * 直接从网卡枚举更稳，也能一并覆盖热点/以太网/USB 共享这些非常规连接。
-     */
-    private fun localSubnets(): List<Pair<String, Int>> = runCatching {
-        NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
-            .flatMap { nif -> nif.inetAddresses.toList().filterIsInstance<Inet4Address>() }
-            .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress }
-            .mapNotNull { addr ->
-                val host = addr.hostAddress ?: return@mapNotNull null
-                val parts = host.split('.')
-                if (parts.size != 4) return@mapNotNull null
-                "${parts[0]}.${parts[1]}.${parts[2]}" to (parts[3].toIntOrNull() ?: return@mapNotNull null)
+    private fun localSubnets(): List<Pair<String, Int>> {
+        val ordered = LinkedHashSet<Pair<String, Int>>()
+
+        // 1. 优先取当前活跃 WiFi / 有线网络的 IPv4 地址所在 /24 网段
+        runCatching {
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val net = cm?.activeNetwork
+            val caps = cm?.getNetworkCapabilities(net)
+            val isLan = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+            if (isLan) {
+                cm?.getLinkProperties(net)?.linkAddresses?.forEach { la ->
+                    val addr = la.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        subnetPair(addr.hostAddress)?.let { ordered += it }
+                    }
+                }
             }
-            .distinct()
-    }.getOrDefault(emptyList())
+        }
+
+        // 2. 枚举网卡补充热点 / USB / 多网卡场景，过滤蜂窝、VPN 和虚拟接口
+        val candidates = runCatching {
+            NetworkInterface.getNetworkInterfaces().toList()
+                .filter { it.isUp && !it.isLoopback && !isIgnoredInterface(it.name) }
+                .flatMap { nif ->
+                    nif.inetAddresses.toList()
+                        .filterIsInstance<Inet4Address>()
+                        .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress }
+                        .mapNotNull { addr ->
+                            val pair = subnetPair(addr.hostAddress) ?: return@mapNotNull null
+                            Triple(nif.name.orEmpty(), addr, pair)
+                        }
+                }
+                .sortedWith(
+                    compareByDescending<Triple<String, Inet4Address, Pair<String, Int>>> { isPreferredLanName(it.first) }
+                        .thenByDescending { it.second.isSiteLocalAddress },
+                )
+                .map { it.third }
+        }.getOrDefault(emptyList())
+
+        ordered.addAll(candidates)
+        return ordered.toList()
+    }
+
+    private fun subnetPair(host: String?): Pair<String, Int>? {
+        val parts = host?.split('.') ?: return null
+        if (parts.size != 4) return null
+        val suffix = parts[3].toIntOrNull() ?: return null
+        return "${parts[0]}.${parts[1]}.${parts[2]}" to suffix
+    }
+
+    private fun isPreferredLanName(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("ap") || n.startsWith("swlan")
+    }
+
+    private fun isIgnoredInterface(name: String?): Boolean {
+        val n = name?.lowercase() ?: return false
+        return IGNORED_IFACE_PREFIXES.any { n.startsWith(it) }
+    }
+
+    private companion object {
+        val IGNORED_IFACE_PREFIXES = listOf(
+            "rmnet", "ccmni", "tun", "tap", "ppp", "pdp", "dummy", "lo", "v4-", "r_rmnet", "clat",
+        )
+    }
 }

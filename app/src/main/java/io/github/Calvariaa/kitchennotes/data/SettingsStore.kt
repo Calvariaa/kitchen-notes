@@ -54,6 +54,8 @@ data class AppSettings(
     val syncOnLaunch: Boolean = true,
     /** 离开编辑页后立即推送 */
     val pushAfterEdit: Boolean = true,
+    /** 后台保持节点在线（开启前台通知 + WifiLock） */
+    val keepOnlineInBackground: Boolean = false,
 
     // ---------- 应用更新 ----------
     /**

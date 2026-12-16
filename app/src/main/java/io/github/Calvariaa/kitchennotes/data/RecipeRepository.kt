@@ -2,7 +2,9 @@ package io.github.Calvariaa.kitchennotes.data
 
 import android.content.Context
 import android.util.Log
+import io.github.Calvariaa.kitchennotes.sync.SyncLock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -112,16 +114,23 @@ class RecipeRepository(private val ctx: Context) {
     // ---------------------------------------------------------------- 写
 
     suspend fun upsert(recipe: Recipe): Recipe = withContext(Dispatchers.IO) {
-        val file = File(Paths.dishesDir(ctx), "${recipe.id}.json")
-        atomicWrite(file, json.encodeToString(Recipe.serializer(), recipe).toByteArray())
-        recipe
+        SyncLock.mutex.withLock {
+            val file = File(Paths.dishesDir(ctx), "${recipe.id}.json")
+            atomicWrite(file, json.encodeToString(Recipe.serializer(), recipe).toByteArray())
+            recipe
+        }
     }
 
     /** 逻辑删除：写墓碑而不是删文件，避免各端图片被反复增删。 */
     suspend fun softDelete(id: String) = withContext(Dispatchers.IO) {
-        val existing = get(id) ?: return@withContext
-        upsert(existing.copy(deleted = true, updatedAt = System.currentTimeMillis()))
-        Unit
+        SyncLock.mutex.withLock {
+            val f = File(Paths.dishesDir(ctx), "$id.json")
+            val existing = if (f.exists()) runCatching { json.decodeFromString<Recipe>(f.readText()) }.getOrNull() else null
+            if (existing != null) {
+                val deleted = existing.copy(deleted = true, updatedAt = System.currentTimeMillis())
+                atomicWrite(f, json.encodeToString(Recipe.serializer(), deleted).toByteArray())
+            }
+        }
     }
 
     suspend fun hardDelete(id: String) = withContext(Dispatchers.IO) {

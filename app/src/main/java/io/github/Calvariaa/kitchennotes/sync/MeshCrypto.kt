@@ -1,6 +1,5 @@
 package io.github.Calvariaa.kitchennotes.sync
 
-import android.util.Base64
 import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.MessageDigest
@@ -10,6 +9,7 @@ import java.security.interfaces.RSAPrivateCrtKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.RSAPrivateCrtKeySpec
 import java.security.spec.RSAPublicKeySpec
+import java.util.Base64 as JBase64
 
 /**
  * 节点身份的密码学部分。
@@ -29,8 +29,8 @@ import java.security.spec.RSAPublicKeySpec
  */
 object MeshCrypto {
 
-    /** 允许的时钟偏差。设备间时间不同步是常态，5 分钟内都算新鲜。 */
-    const val MAX_SKEW_MS = 5 * 60_000L
+    /** 允许的时钟偏差。设备间时间不同步是常态，10 分钟内都算新鲜。 */
+    const val MAX_SKEW_MS = 10 * 60_000L
 
     fun randomNonce(): String {
         val bytes = ByteArray(12)
@@ -71,8 +71,42 @@ object MeshCrypto {
         val sig = Signature.getInstance("SHA256withRSA")
         sig.initVerify(key)
         sig.update(canonical(scope, timeMs, nonce))
-        sig.verify(Base64.decode(signatureB64, Base64.NO_WRAP))
+        sig.verify(JBase64.getDecoder().decode(signatureB64.trim()))
     }.getOrDefault(false)
+
+    // ------------------------------------------------------------ Kn2 共享密钥 HMAC 鉴权
+
+    fun canonicalV2(
+        method: String,
+        path: String,
+        nodeId: String,
+        timeMs: Long,
+        nonce: String,
+    ): String = "KN2\n${method.uppercase()}\n$path\n$nodeId\n$timeMs\n$nonce"
+
+    fun signV2(
+        secret: String,
+        method: String,
+        path: String,
+        nodeId: String,
+        timeMs: Long,
+        nonce: String,
+    ): String = hmachex(secret, canonicalV2(method, path, nodeId, timeMs, nonce))
+
+    fun verifyV2(
+        secret: String,
+        method: String,
+        path: String,
+        nodeId: String,
+        timeMs: Long,
+        nonce: String,
+        macHex: String,
+    ): Boolean {
+        if (secret.isBlank() || macHex.isBlank()) return false
+        val expected = signV2(secret, method, path, nodeId, timeMs, nonce).toByteArray(Charsets.US_ASCII)
+        val actual = macHex.trim().lowercase().toByteArray(Charsets.US_ASCII)
+        return MessageDigest.isEqual(expected, actual)
+    }
 
     // ------------------------------------------------------------ 成员资格
 
@@ -135,7 +169,7 @@ object MeshCrypto {
         val key = SshKeyReader.parsePrivateKey(privateKeyPem) ?: return null
         val cipher = javax.crypto.Cipher.getInstance("RSA/ECB/OAEPWithSHA-256AndMGF1Padding")
         cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key)
-        String(cipher.doFinal(Base64.decode(payloadB64, Base64.NO_WRAP)), Charsets.UTF_8)
+        String(cipher.doFinal(JBase64.getDecoder().decode(payloadB64.trim())), Charsets.UTF_8)
     }.getOrNull()
 
     // ------------------------------------------------------------ 基础件
@@ -154,8 +188,8 @@ object MeshCrypto {
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private fun b64(bytes: ByteArray, urlSafe: Boolean = false): String =
-        if (urlSafe) Base64.encodeToString(bytes, Base64.NO_WRAP or Base64.URL_SAFE or Base64.NO_PADDING)
-        else Base64.encodeToString(bytes, Base64.NO_WRAP)
+        if (urlSafe) JBase64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+        else JBase64.getEncoder().encodeToString(bytes)
 }
 
 /**
@@ -173,18 +207,19 @@ object SshKeyReader {
     fun parsePublicKey(openSsh: String): RSAPublicKey? = runCatching {
         val parts = openSsh.trim().split(Regex("\\s+"))
         if (parts.size < 2 || parts[0] != "ssh-rsa") return null
-        val blob = Base64.decode(parts[1], Base64.NO_WRAP)
+        val blob = JBase64.getDecoder().decode(parts[1].trim())
         val r = BlobReader(blob)
         if (r.readString() != "ssh-rsa") return null
         val e = r.readMpInt()
         val n = r.readMpInt()
-        KeyFactory.getInstance("RSA").generatePublic(RSAPublicKeySpec(n, e)) as RSAPublicKey    }.getOrNull()
+        KeyFactory.getInstance("RSA").generatePublic(RSAPublicKeySpec(n, e)) as RSAPublicKey
+    }.getOrNull()
 
     /** 解析 `-----BEGIN OPENSSH PRIVATE KEY-----` 块（本 App 自己生成的，无密码无 KDF） */
     fun parsePrivateKey(pem: String): RSAPrivateCrtKey? = runCatching {
         val b64 = pem.lines().filterNot { it.startsWith("-----") }.joinToString("").trim()
         if (b64.isEmpty()) return null
-        val r = BlobReader(Base64.decode(b64, Base64.NO_WRAP))
+        val r = BlobReader(JBase64.getDecoder().decode(b64))
         // magic 是 "openssh-key-v1\0"，恰好 15 字节
         if (r.readBytes(15).toString(Charsets.US_ASCII) != "openssh-key-v1\u0000") return null
         if (r.readString() != "none") return null // 加密私钥不支持：本 App 不生成
